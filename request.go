@@ -9,6 +9,8 @@ import (
 	"slices"
 
 	"github.com/bankai-tensei/gowaku"
+	"github.com/bankai-tensei/gowaku/semantics"
+	"github.com/bankai-tensei/gowaku/widgets/basic"
 	"github.com/bankai-tensei/gowaku/widgets/control"
 )
 
@@ -36,6 +38,9 @@ type Result struct {
 // the workbench does it, once. A refused or unknown outcome stays in the panel until the user
 // dismisses it. An accepted one is shown only if the panel was closed when it came, the next
 // time the panel is open.
+//
+// Asking again repeats the request as it was. If a newer one for the same target was accepted
+// since, the older one can write over it.
 type Request struct {
 	// Title says what is asked for, in full. It is shown with the outcome, and is only
 	// text for people: two requests may have the same one.
@@ -49,7 +54,8 @@ type Request struct {
 	Target string
 	// Do has the effect, away from the window's goroutine. The number names this request:
 	// when the user asks again after an unknown outcome, Do runs again with the same one,
-	// and must not have the effect twice.
+	// and must not have the effect twice. Do must return, if need be with an unknown
+	// outcome after a time of its own: until then, Target stays blocked in this loading.
 	Do func(ctx context.Context, number string) Result
 	// Then, if set, hears the result on the window's goroutine, so that the view can
 	// follow. It is dropped if the panel was closed in the meantime, or no longer shows
@@ -76,15 +82,19 @@ type buttonKey struct {
 	record, target, label string
 }
 
-// Button returns a button that submits r. It is disabled if Do is nil, and while a request
-// for the same target waits for its answer. If the record or the target of the button
+// Button returns a button that submits r. It is disabled if Do is nil. While a request for
+// the same target waits for its answer, it does nothing, but keeps the keyboard. If the record or the target of the button
 // changes while it is pressed, the press does nothing.
 func (p *Panel) Button(label string, style control.ButtonStyle, r Request) gowaku.Widget {
 	b := control.Button{Label: label, Style: style, OnPress: func() { p.Submit(r) }}
-	if r.Do == nil || p.waiting(r.target()) {
+	opacity := float32(1)
+	switch {
+	case r.Do == nil:
 		b.OnPress = nil
+	case p.waiting(r.target()):
+		b.OnPress, b.State, opacity = func() {}, semantics.Disabled, 0.5
 	}
-	return gowaku.Keyed(buttonKey{p, r.Record, r.target(), label}, b)
+	return gowaku.Keyed(buttonKey{p, r.Record, r.target(), label}, basic.Opacity{Opacity: opacity, Child: b})
 }
 
 // Submit asks for r now. If r cannot be asked for, because its record is no longer shown or
@@ -103,10 +113,11 @@ func (p *Panel) Submit(r Request) {
 	w.run(q)
 }
 
-// waiting reports whether a request for target has no answer yet.
+// waiting reports whether a request for target has no answer yet. One of an earlier loading
+// does not count: it may never get one.
 func (p *Panel) waiting(target string) bool {
 	return slices.ContainsFunc(p.load.workbench.requests[p.key()], func(q *request) bool {
-		return q.Outcome == pending && q.target() == target
+		return q.panel == p && q.Outcome == pending && q.target() == target
 	})
 }
 

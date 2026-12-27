@@ -331,6 +331,89 @@ func TestRowsAreTargets(t *testing.T) {
 	e.did(t, "x", "y")
 }
 
+// A request without a target is about its record.
+func TestRecordIsTheTargetIfNoneIsNamed(t *testing.T) {
+	e, tt := newEditor(t, func(e *editor, record string) gowaku.Widget {
+		return basic.VStack(
+			e.panel.Button("Save", control.ButtonNormal, workbench.Request{Title: "Save A", Record: record, Do: e.does("save")}),
+			e.panel.Button("Delete", control.ButtonNormal, workbench.Request{Title: "Delete A", Target: "A", Do: e.does("delete")}),
+		)
+	})
+	e.panel.Open("A")
+	tt.Settle()
+	tt.Tap("Save")
+	tt.Tap("Delete")
+	sees(t, tt, "Delete A", false)
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	answered(t, tt)
+	tt.Tap("Delete")
+	tt.Tap("Save")
+	sees(t, tt, "Save A", false)
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	answered(t, tt)
+	e.did(t, "save", "delete")
+}
+
+// A request that never answers blocks its target only until the extension is loaded again.
+func TestNewLoadingIsNotBlocked(t *testing.T) {
+	never := make(chan struct{})
+	t.Cleanup(func() { close(never) })
+	r := new(records)
+	r.do = func(context.Context, string) workbench.Result {
+		if r.writes.Load() == 1 {
+			<-never
+		}
+		return workbench.Result{Outcome: workbench.Accepted}
+	}
+	ext := r.extension("Files", workbench.Left)
+	w, tt := open(t, ext)
+	r.panel.Open("A")
+	tt.Settle()
+	tt.Tap("Write")
+	tt.WaitUntil(func() bool { return r.writes.Load() == 1 }, time.Second)
+	w.Unload("Files")
+	if err := w.Load(ext); err != nil {
+		t.Fatal(err)
+	}
+	r.panel.Open("A")
+	tt.Settle()
+	tt.Tap("Write")
+	tt.WaitUntil(func() bool { return r.writes.Load() == 2 && len(tt.FindAll("waiting for an answer")) == 1 }, time.Second)
+}
+
+func TestButtonKeepsTheKeyboard(t *testing.T) {
+	e, tt := newEditor(t, func(e *editor, _ string) gowaku.Widget {
+		return e.panel.Button("Save", control.ButtonNormal, workbench.Request{Title: "Save A", Target: "A", Do: e.does("save")})
+	})
+	focused := func() bool {
+		n, ok := tt.Find("Save")
+		return ok && n.State&semantics.Focused != 0
+	}
+	for range 10 {
+		if focused() {
+			break
+		}
+		tt.Key(input.KeyTab, 0)
+	}
+	tt.Key(input.KeyEnter, 0)
+	if !focused() {
+		t.Fatalf("the keyboard is lost while the request waits\n%s", tt.Dump())
+	}
+	tt.Key(input.KeyEnter, 0) // does nothing
+	if n := count(tt, "Save A"); n != 1 {
+		t.Fatalf("%d requests", n)
+	}
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	answered(t, tt)
+	if !focused() {
+		t.Fatal("the keyboard is lost after the answer")
+	}
+	tt.Key(input.KeyEnter, 0)
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	answered(t, tt)
+	e.did(t, "save", "save")
+}
+
 func TestAskingAgainTwiceIsOnce(t *testing.T) {
 	e, tt := newEditor(t, func(e *editor, _ string) gowaku.Widget {
 		return e.panel.Button("Save", control.ButtonNormal, workbench.Request{Title: "Save A", Target: "A", Do: e.does("save")})
