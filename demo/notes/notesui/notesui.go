@@ -119,9 +119,8 @@ type view struct {
 
 type viewState struct {
 	gowaku.StateOf[view]
-	details bool    // whether those of the trouble are shown
-	draft   string  // of a new note
-	edit    *string // the new text of the record, or nil if it was not touched
+	draft string  // of a new note
+	edit  *string // the new text of the record, or nil if it was not touched
 }
 
 func (view) CreateState() gowaku.State { return &viewState{} }
@@ -136,7 +135,7 @@ func (s *viewState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	x := s.Widget().x
 	children := []gowaku.Widget{}
 	if x.trouble.State != "" {
-		children = append(children, s.troubleNotice(ctx))
+		children = append(children, x.troubleNotice(ctx))
 	}
 	if x.now.Known && x.now.Err != nil {
 		children = append(children, notice(ctx, "This list may be old."))
@@ -217,20 +216,11 @@ func (s *viewState) editor() gowaku.Widget {
 	}}
 }
 
-func (s *viewState) troubleNotice(ctx gowaku.BuildContext) gowaku.Widget {
-	x := s.Widget().x
-	children := []gowaku.Widget{notice(ctx, x.Instance+" is "+x.trouble.State)}
-	if x.trouble.Details != "" {
-		link := control.Link{Label: "Details", OnPress: func() { s.SetState(func() { s.details = !s.details }) }}
-		if s.details {
-			link.Label = "Hide details"
-		}
-		children = append(children, link)
-		if s.details {
-			children = append(children, basic.Text{Content: x.trouble.Details, Style: basic.ThemeOf(ctx).Text.Caption})
-		}
-	}
-	return basic.Column{Size: layout.MainMin, Spacing: theme.Space4, Children: children}
+func (x *extension) troubleNotice(ctx gowaku.BuildContext) gowaku.Widget {
+	return basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Spacing: theme.Space4, Children: []gowaku.Widget{
+		notice(ctx, x.Instance+" is "+x.trouble.State),
+		workbench.Details{Text: x.trouble.Details},
+	}}
 }
 
 func notice(ctx gowaku.BuildContext, message string) gowaku.Widget {

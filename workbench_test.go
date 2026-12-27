@@ -189,11 +189,21 @@ func TestUnknownIsRepeatedOnlyOnRequest(t *testing.T) {
 		tt.WaitUntil(func() bool { _, ok := tt.Find(label); return ok }, 0)
 	}
 	tt.Tap("Write")
-	shows("unknown: no answer")
+	shows("It is not known whether the change was saved.")
+	sees(t, tt, "no answer", false)
+	tt.Tap("Details")
+	sees(t, tt, "no answer", true)
+	for _, warning := range tt.Warnings() {
+		t.Error(warning)
+	}
+	tt.Tap("Hide details")
+	sees(t, tt, "no answer", false)
 	r.panel.Open("B") // the request keeps its own target
 	tt.Settle()
 	tt.Tap("Ask again")
-	shows("unknown: not let in")
+	shows("It is not known whether the change was saved.")
+	tt.Tap("Details")
+	sees(t, tt, "not let in", true)
 	tt.Tap("Ask again")
 	answered(t, tt)
 	if len(numbers) != 3 || numbers[0] != numbers[1] || numbers[1] != numbers[2] || r.target.Load() != "A" {

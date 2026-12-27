@@ -24,7 +24,8 @@ const (
 	pending = Outcome("waiting for an answer")
 )
 
-// Result is the answer to a request. Reason explains any outcome but Accepted.
+// Result is the answer to a request. Reason explains any outcome but Accepted. The panel
+// shows it with a refused request, and behind a details link with an unknown one.
 type Result struct {
 	Outcome Outcome
 	Reason  string

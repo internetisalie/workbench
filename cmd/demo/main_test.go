@@ -95,7 +95,7 @@ func TestLostAnswerInTheWindow(t *testing.T) {
 
 	line.LoseNextAnswer()
 	add("second")
-	wait(tt, "unknown: ", true)
+	wait(tt, "It is not known whether", true)
 	wait(tt, "Shared is unreachable", true)
 	wait(tt, "Shared/connection", false)
 	tt.Tap("Details")
@@ -120,13 +120,14 @@ func TestLostAnswerInTheWindow(t *testing.T) {
 	tt.Tap("Shared")
 	tt.Tap("Ask again")
 	wait(tt, "waiting for an answer", false)
-	wait(tt, "unknown: ", true)
+	wait(tt, "It is not known whether", true)
 
+	wait(tt, "It is not known whether the change was saved.", true)
 	line.Restore()
 	wait(tt, "NOTE-2 second", true)
 	wait(tt, "Shared is ", false)
 	wait(tt, "This list may be old.", false)
-	wait(tt, "unknown: ", true) // nobody asked again
+	wait(tt, "It is not known whether", true) // nobody asked again
 	tt.Tap("Ask again")
 	wait(tt, "waiting for an answer", false)
 	wait(tt, "Dismiss", false)

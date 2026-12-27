@@ -217,7 +217,11 @@ func (v requestView) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	w := q.panel.load.workbench
 	children := []gowaku.Widget{
 		basic.Text{Content: q.Title, Style: th.Text.Headline.WithMaxLines(2)},
-		basic.Text{Content: strings.TrimSuffix(string(q.Outcome)+": "+q.Reason, ": ")},
+	}
+	if q.Outcome == Unknown {
+		children = append(children, basic.Text{Content: "It is not known whether the change was saved."}, Details{Text: q.Reason})
+	} else {
+		children = append(children, basic.Text{Content: strings.TrimSuffix(string(q.Outcome)+": "+q.Reason, ": ")})
 	}
 	var buttons []gowaku.Widget
 	if q.canRepeat() {
