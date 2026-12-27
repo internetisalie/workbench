@@ -10,7 +10,7 @@ import (
 	"github.com/bankai-tensei/gowaku/widgets/interact"
 )
 
-// Extension brings panels, commands and settings into a workbench.
+// Extension brings panels, commands, links and settings into a workbench.
 type Extension struct {
 	// Name is unique in a workbench.
 	Name string
@@ -25,6 +25,7 @@ type Extension struct {
 type Load struct {
 	workbench *Workbench
 	name      string
+	number    int // tells this loading from every other
 	ctx       context.Context
 	cancel    context.CancelFunc
 	ended     bool
@@ -33,6 +34,7 @@ type Load struct {
 	panels   []*Panel
 	commands []Command
 	settings []settingRow
+	links    []Link
 }
 
 // Side is the rail that a panel's button is on.

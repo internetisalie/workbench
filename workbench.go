@@ -1,6 +1,6 @@
 // Package workbench is a window that extensions fill. It owns the two rails, the panels
-// beside them, the commands, the settings and the requests, and knows nothing about what
-// an extension is for.
+// beside them, the commands, the links, the settings and the requests, and knows nothing
+// about what an extension is for.
 //
 // Everything here belongs to the goroutine that builds the window, except Load.Update and
 // Load.Go, which any goroutine may call. An extension's code that fails, by an error or a
@@ -28,6 +28,7 @@ type Workbench struct {
 	loads   []*Load
 	open    [2]*Panel // by Side
 	opening int       // numbers each opening of a panel
+	loading int       // numbers each loading of an extension
 	// These outlive panels and loads. They are kept by extension and panel or setting.
 	requests map[string][]*request
 	values   map[string]any
@@ -50,7 +51,8 @@ func (w *Workbench) Load(ext Extension) error {
 	if w.find(ext.Name) != nil {
 		return fmt.Errorf("extension %q is already loaded", ext.Name)
 	}
-	l := &Load{workbench: w, name: ext.Name}
+	w.loading++
+	l := &Load{workbench: w, name: ext.Name, number: w.loading}
 	l.ctx, l.cancel = context.WithCancel(w.ctx)
 	w.loads = append(w.loads, l)
 	err := contain(func() error { return ext.Start(l) })
@@ -164,7 +166,7 @@ func (l *Load) fail(err error) {
 	}
 	slog.Error("An extension failed", "extension", l.name, "error", err)
 	l.end()
-	l.commands, l.settings = nil, nil
+	l.commands, l.settings, l.links = nil, nil, nil
 	if len(l.panels) == 0 {
 		l.panels = []*Panel{{PanelOptions: PanelOptions{ID: "failed", Title: l.name}, load: l}}
 	}

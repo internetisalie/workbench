@@ -50,6 +50,7 @@ type Trouble struct {
 
 type extension struct {
 	Options
+	load        *workbench.Load
 	panel       *workbench.Panel
 	newestFirst *workbench.Setting[bool]
 
@@ -61,7 +62,7 @@ type extension struct {
 // New returns the extension for one instance.
 func New(options Options) workbench.Extension {
 	return workbench.Extension{Name: options.Instance, Start: func(l *workbench.Load) error {
-		x := &extension{Options: options}
+		x := &extension{Options: options, load: l}
 		x.newestFirst = workbench.Declare(l, "Newest note first", false)
 		x.panel = l.Panel(workbench.PanelOptions{
 			ID: Panel, Title: x.Instance, Icon: x.Icon, Side: x.Side,
@@ -207,10 +208,12 @@ func (s *viewState) editor() gowaku.Widget {
 		return basic.Text{Content: id + " is not in this list."}
 	}
 	text := x.now.List.Notes[i].Text
+	read := x.load.Prose(x.Instance, text) // with its links, while the field has the source
 	if s.edit != nil {
 		text = *s.edit
 	}
 	return basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Spacing: theme.Space8, Children: []gowaku.Widget{
+		read,
 		gowaku.Keyed(id, field.Input{Label: "Text of " + id, Value: text, OnChange: func(v string) { s.SetState(func() { s.edit = &v }) }}),
 		basic.HStack(x.panel.Button("Save", control.ButtonNormal, x.write(id, text, nil))),
 	}}
