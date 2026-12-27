@@ -1,0 +1,114 @@
+// Command demo is the product: the one place that says which components and extensions
+// there are, and what supplies each service.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/internetisalie/workbench"
+	"github.com/internetisalie/workbench/demo/notes/notesui"
+	"github.com/internetisalie/workbench/demo/notes/supply"
+
+	"code.internetisalie.net/glimmer/component"
+	"github.com/bankai-tensei/gowaku"
+	"github.com/bankai-tensei/gowaku/input"
+	"github.com/bankai-tensei/gowaku/widgets/basic"
+	"github.com/bankai-tensei/gowaku/widgets/interact"
+)
+
+// settings are what the user chooses when starting the demo.
+type settings struct {
+	work, home, shared string
+	every              time.Duration
+}
+
+const (
+	work   = "Work"
+	home   = "Home"
+	shared = "Shared"
+)
+
+// table decides what stands behind each service.
+func (s settings) table() []component.Row {
+	const always = "the demo always keeps it in this process"
+	rows := []component.Row{supply.InFile(work, s.work, always), supply.InFile(home, s.home, always)}
+	if strings.HasPrefix(s.shared, "http://") || strings.HasPrefix(s.shared, "https://") {
+		return append(rows, supply.FromServer(shared, s.shared, "-shared is an address", s.every))
+	}
+	return append(rows, supply.InFile(shared, s.shared, "-shared is a file"))
+}
+
+// extensions has one panel for each instance.
+func extensions(host *component.Host, every time.Duration) []workbench.Extension {
+	var all []workbench.Extension
+	for i, instance := range []string{work, home, shared} {
+		side := workbench.Left
+		if instance == shared {
+			side = workbench.Right
+		}
+		all = append(all, notesui.New(notesui.Options{
+			Instance: instance, Notes: supply.Of(host, instance), Side: side, Every: every,
+			Shortcut: interact.Shortcut{Key: input.Key1 + input.KeyCode(i), Modifiers: input.ModControl},
+			Trouble: func() string {
+				view := supply.Health(host, instance)
+				if view.State == component.Ready {
+					return ""
+				}
+				return strings.TrimSuffix(string(view.State)+": "+view.Reason, ": ")
+			},
+		}))
+	}
+	return all
+}
+
+func main() {
+	var s settings
+	flag.StringVar(&s.work, "work", "work.notes", "file of the notes of Work")
+	flag.StringVar(&s.home, "home", "home.notes", "file of the notes of Home")
+	flag.StringVar(&s.shared, "shared", "http://127.0.0.1:7070", "address of the server, or file, of the notes of Shared")
+	plan := flag.Bool("plan", false, "print what supplies each service, and start nothing")
+	flag.Parse()
+	s.every = 2 * time.Second
+
+	table := component.NewPlan(s.table()...)
+	if *plan {
+		fmt.Print(table)
+		return
+	}
+	if err := run(context.Background(), table, s); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+// run shows the window until it is closed.
+func run(ctx context.Context, table *component.Plan, s settings) (err error) {
+	host, err := component.Start(ctx, table, component.Options{Name: "demo", Log: slog.NewTextHandler(os.Stderr, nil)})
+	if err != nil {
+		return err
+	}
+	defer func() { err = errors.Join(err, host.Close(ctx)) }()
+	w := workbench.New(ctx, welcome{})
+	defer w.Close()
+	for _, ext := range extensions(host, s.every) {
+		_ = w.Load(ext) // its panel shows the error
+	}
+	return gowaku.Run(gowaku.App{Title: "Workbench demo", Width: 1200, Height: 760, Home: w.Window()})
+}
+
+type welcome struct{ gowaku.StatelessBase }
+
+func (welcome) Build(ctx gowaku.BuildContext) gowaku.Widget {
+	th := basic.ThemeOf(ctx)
+	return basic.Center{Child: basic.VStack(
+		basic.Text{Content: "Workbench demo", Style: th.Text.LargeTitle},
+		basic.Text{Content: "Ctrl+1, 2 and 3 open the notes. Ctrl+Shift+P finds every command."},
+	)}
+}
