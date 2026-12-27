@@ -250,7 +250,7 @@ func TestLinksInTheWindow(t *testing.T) {
 	s.script = filepath.Join(t.TempDir(), "links.lua")
 	host, tt := window(t, s, gowakutest.Options{})
 	for _, instance := range []string{work, home} {
-		supply.Of(host, instance).Write(t.Context(), notes.Request{Number: "1", Text: "first in " + instance})
+		supply.Of(host, instance).Write(t.Context(), notes.Request{Number: "1", Text: "first in " + instance + ", not NOTE-2"})
 	}
 	command := func(name string) {
 		tt.Key(input.KeyP, input.ModControl|input.ModShift)
@@ -272,12 +272,16 @@ func TestLinksInTheWindow(t *testing.T) {
 		t.Fatal(err)
 	}
 	command("Load links to notes")
+	tt.WaitUntil(func() bool { // it has read both
+		n, ok := tt.FindRole(semantics.RoleButton, noteslua.Name)
+		return ok && n.Value == "2"
+	}, 20*time.Second)
 	tt.Tap(noteslua.Name)
 	tap("NOTE-1")
 	link(home, true)
 	tap(work)
 	wait(tt, "Text of NOTE-1", true)
-	wait(tt, "first in Work", true)
+	wait(tt, "NOTE-1 first in Work", true)
 	tt.Tap("Close Work")
 	if err := host.Stop(t.Context(), work); err != nil {
 		t.Fatal(err)

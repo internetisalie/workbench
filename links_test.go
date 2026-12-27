@@ -210,6 +210,8 @@ func TestLinksAreFoundInProseOnly(t *testing.T) {
 		`\R1 !R2 [x]R3 a**R4**b R5`:                                                       {"R5"},
 		"[R1] (R2) \"R3\"":                                                                {"R1", "R2", "R3"},
 		"R1 part 2 and R3":                                                                {"R1 part 2", "R3"}, // the first, then the longest
+		"![a R1](x) R2":                                                                   {"R2"},
+		"R1 a://x":                                                                        {"R1"},
 		"nothing":                                                                         nil,
 		"R1! R2& R3&#50; \\R4 !R5 ]R6":                                                    {"R1"},
 		"R1\\ R2":                                                                         {"R1", "R2"},
@@ -285,6 +287,7 @@ func TestLongTextIsSearchedUpToAParagraph(t *testing.T) {
 		want []string
 	}{
 		"across the limit": {"R1\n \n" + filler(limit-7) + "R12", []string{"R1"}},
+		"two before it":    {"R1\n\nR2\n\n" + filler(limit), []string{"R1", "R2"}},
 		"one paragraph":    {"R1 " + filler(limit), nil},
 		"just fits":        {"R1 " + filler(limit-6) + "R12", []string{"R1", "R12"}},
 	} {
@@ -308,7 +311,7 @@ func texts(tt *gowakutest.Tester) string {
 }
 
 // Links do not change what a text says, here for texts put together at random. The parsers of
-// the toolkit and of this package still disagree about about one such text in 9,000.
+// the toolkit and of this package still disagree about one such text in 9,000.
 func TestLinksLeaveTheTextAsItIs(t *testing.T) {
 	a, p := new(records), new(page)
 	w := workbench.New(t.Context(), basic.SizedBox{})

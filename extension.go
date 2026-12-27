@@ -7,6 +7,7 @@ import (
 
 	"github.com/bankai-tensei/gowaku"
 	"github.com/bankai-tensei/gowaku/paint"
+	"github.com/bankai-tensei/gowaku/widgets/basic"
 	"github.com/bankai-tensei/gowaku/widgets/interact"
 )
 
@@ -68,6 +69,7 @@ type Panel struct {
 	load    *Load
 	count   int
 	record  string
+	scroll  basic.ScrollController
 	// opening is the number of the latest opening. What was asked for in an earlier one
 	// no longer changes the view.
 	opening int
@@ -137,6 +139,9 @@ func (p *Panel) Open(record string) {
 	w := p.load.workbench
 	if !slices.Contains(w.loads, p.load) {
 		return
+	}
+	if record != p.record {
+		p.scroll.JumpTo(0) // the place in one record means nothing in another
 	}
 	p.record = record
 	if !p.shown() {

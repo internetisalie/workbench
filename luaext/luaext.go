@@ -64,7 +64,7 @@ var limits = lua.RuntimeResources{Cpu: 5_000_000, Memory: 64 << 20}
 // What a script hands over is drawn, and drawing has no limit of its own.
 const (
 	maxRows  = 1000
-	maxText  = 256 << 10 // bytes, in all rows together
+	maxText  = 256 << 10 // bytes, in one field and in all rows together
 	maxError = 1 << 10
 )
 
@@ -239,8 +239,10 @@ func (s *script) command(c *lua.GoCont) (lua.Value, error) {
 	if err != nil {
 		return lua.NilValue, err
 	}
-	run := f.function("run")
-	s.load.Command(workbench.Command{Name: f.text("name"), Run: func() { s.call(run) }})
+	run, name := f.function("run"), f.text("name")
+	if f.err == nil {
+		s.load.Command(workbench.Command{Name: name, Run: func() { s.call(run) }})
+	}
 	return lua.NilValue, f.err
 }
 
@@ -273,6 +275,9 @@ func (s *script) setting(c *lua.GoCont) (lua.Value, error) {
 	}
 	var value func() lua.Value
 	initial := c.Arg(1)
+	if text, _ := initial.TryString(); len(title)+len(text) > maxText {
+		return lua.NilValue, fmt.Errorf("a setting has more than %d bytes of text", maxText)
+	}
 	if v, ok := initial.TryBool(); ok {
 		setting := workbench.Declare(s.load, title, v)
 		value = func() lua.Value { return lua.BoolValue(setting.Value()) }
@@ -331,6 +336,12 @@ func (f *fields) get(name, kind string, ok func(lua.Value) bool) lua.Value {
 
 func (f *fields) text(name string) string {
 	value, _ := f.get(name, "string", func(v lua.Value) bool { _, ok := v.TryString(); return ok }).TryString()
+	if len(value) > maxText {
+		if f.err == nil {
+			f.err = fmt.Errorf("the field %q has more than %d bytes", name, maxText)
+		}
+		return ""
+	}
 	f.size += len(value)
 	return value
 }

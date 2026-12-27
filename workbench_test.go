@@ -721,3 +721,35 @@ func TestPanelScrolls(t *testing.T) {
 	}
 	tt.Tap("Close Long") // which did not scroll away
 }
+
+// Another record starts at its top, and the same one stays where it is.
+func TestAnotherRecordStartsAtItsTop(t *testing.T) {
+	var panel *workbench.Panel
+	_, tt := open(t, workbench.Extension{Name: "Long", Start: func(l *workbench.Load) error {
+		panel = l.Panel(workbench.PanelOptions{ID: "main", Title: "Long", Icon: icons.File(), Build: func(record string) gowaku.Widget {
+			return basic.VStack(basic.Text{Content: "top of " + record}, basic.SizedBox{Height: 3000})
+		}})
+		return nil
+	}})
+	top := func(record string) float32 {
+		t.Helper()
+		panel.Open(record)
+		tt.Settle()
+		n, ok := tt.Find("top of " + record)
+		if !ok {
+			t.Fatal(tt.Dump())
+		}
+		return n.Rect.Y
+	}
+	start := top("A")
+	title, _ := tt.FindRole(semantics.RoleHeading, "Long")
+	below := title.Rect.Center()
+	below.Y += 100
+	tt.ScrollAt(below, 0, -100, 0)
+	if y := top("A"); y >= start {
+		t.Errorf("A went back to its top, %v", y)
+	}
+	if y := top("B"); y != start {
+		t.Errorf("B starts at %v, want %v", y, start)
+	}
+}

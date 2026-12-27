@@ -172,7 +172,7 @@ func (s *panelFrameState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 				Child: basic.Text{Content: p.options.Title, Style: th.Text.Title.WithMaxLines(1)}}},
 			control.Button{Label: "Close " + p.options.Title, Icon: icons.Close(), HideLabel: true, Style: control.ButtonQuiet, OnPress: s.close},
 		}},
-		basic.Expanded{Child: basic.Scroll{Child: core.ErrorBoundary{
+		basic.Expanded{Child: basic.Scroll{Controller: &p.scroll, Child: core.ErrorBoundary{
 			Child: panelBody{panel: p, record: p.record},
 			Fallback: func(cause core.Panic) core.Widget {
 				return failure{name: p.options.Title, reason: cause.String()}

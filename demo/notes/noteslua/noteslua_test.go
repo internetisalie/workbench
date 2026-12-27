@@ -2,6 +2,8 @@ package noteslua_test
 
 import (
 	"context"
+	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -237,4 +239,39 @@ func TestUnloadTakesTheLuaExtensionOnly(t *testing.T) {
 	d.press("NOTE-12")
 	d.Release()
 	d.sees("Text of NOTE-12", true)
+}
+
+// However much mentions other notes, the panel shows some of it and the links stay.
+func TestMoreMentionsThanFit(t *testing.T) {
+	for name, c := range map[string]struct {
+		notes, size int
+		left        string
+	}{
+		"many": {1100, 10, "too many: 600"},
+		"long": {500, 600, "too many: 215"},
+		"huge": {1, 300_000, "too many: 1"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := start(t)
+			d.bench.Unload(noteslua.Name)
+			d.home = &shelf{notes: []notes.Note{{ID: "NOTE-12", Text: "at home"}}}
+			d.work = &shelf{}
+			for i := range c.notes {
+				d.work.notes = append(d.work.notes, notes.Note{ID: fmt.Sprintf("NOTE-%d", 1+i*100), Text: "NOTE-12 " + strings.Repeat("x", c.size-8)})
+			}
+			if err := d.bench.Load(d.lua()); err != nil {
+				t.Fatal(err)
+			}
+			d.WaitUntil(func() bool {
+				n, ok := d.FindRole(semantics.RoleButton, "Mentions")
+				return ok && n.Value == strconv.Itoa(c.notes)
+			}, 0)
+			d.Tap("Mentions")
+			if _, ok := d.FindFunc(func(n *gowakutest.Node) bool { return strings.HasSuffix(n.Label, c.left) }); !ok {
+				dump := d.Dump()
+				t.Fatal(dump[:min(len(dump), 4000)])
+			}
+			d.waitLink("NOTE-1", true)
+		})
+	}
 }

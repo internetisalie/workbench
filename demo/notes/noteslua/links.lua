@@ -5,6 +5,9 @@
 -- and notes.having(id) the instances that have a note with that ID. Their extensions are
 -- called as the instances, with a panel "notes" whose records are the IDs.
 
+-- A panel that returns too much fails, so what goes past this is left out.
+local max_shown, max_bytes = 500, 200000
+
 local mentions = {}
 local with_owner = workbench.setting("Say where a note is", true)
 
@@ -17,9 +20,19 @@ local panel = workbench.panel {
 	side = "right",
 	build = function()
 		local texts = { { text = "Notes that mention another one. This text belongs to no instance, so `NOTE-1` in it can mean several: NOTE-1." } }
+		local bytes, left_out = 0, 0
 		for _, note in ipairs(mentions) do
-			local title = with_owner() and note.id .. " in " .. note.instance or note.id
-			texts[#texts + 1] = { owner = note.instance, text = "**" .. title .. "**\n\n" .. note.text }
+			local size = #note.text + 100 -- with the title and the owner
+			if #texts > max_shown or bytes + size > max_bytes then
+				left_out = left_out + 1
+			else
+				bytes = bytes + size
+				local title = with_owner() and note.id .. " in " .. note.instance or note.id
+				texts[#texts + 1] = { owner = note.instance, text = "**" .. title .. "**\n\n" .. note.text }
+			end
+		end
+		if left_out > 0 then
+			table.insert(texts, 2, { text = "Not shown, because there are too many: " .. left_out })
 		end
 		return texts
 	end,
