@@ -8,38 +8,6 @@ Can a desktop application be put together from a workbench that knows nothing ab
 
 Step 1 answers it with a demo app. The first real product, a much larger desktop application, moves onto the workbench later and feature by feature, if the answer is yes.
 
-## Proposed answers to open points
-
-Checking this brief against the code showed places where the two do not fit, and the decisions on links and on the notes code leave two details open. **Every answer in this section is a proposal and none is confirmed yet.** The text concerned points here. Once an answer is confirmed it moves into that text and leaves this list.
-
-**P1. Loops** (proposal). The registry below refuses every loop, while proof 11 needs one with an optional link to work.
-
-- A requirement is marked required or optional. Only a loop made of required links alone is refused.
-- Starting and stopping order follow the required links only.
-- A component gets an optional service as a handle, not as a value. Calls through it are refused until the provider is ready and again once it is withdrawn, so it may not be relied on during start.
-- Withdrawing a provider also withdraws those that require it. Those with an optional link go on, degraded.
-- There are no separate grants. The product's table names, for each service a component takes from another instance, the instance that supplies it. Without that entry nothing outside the instance can be reached, so the entry is the grant.
-- If the provider of an optional link is missing, the plan shows that and the start goes on; a missing required one still stops everything (proof 13).
-
-**P2. Deadline for shutdown** (proposal). The registry's `Close` and `Disable` wait without limit for calls and stop hooks. They get a deadline instead. One deadline covers the whole shutdown, not each component. When it passes, shutdown returns an error naming what is still running. A store is never closed under a running call: its cleanup goes on in the background, still happens once, and the component is not reported as stopped before that. No replacement on the same store starts until then. A stop hook is not told the deadline: the host stops waiting for it, but cannot ask it to hurry.
-
-**P3. An answer that arrives during shutdown** (proposal). The registry drops it, also when it is a success, and returns the same error as for a call it never let in. A saved note would look refused.
-
-- Never let in: **refused**. Nothing happened.
-- Let in, and the answer arrives: it is delivered as it is, so a saved note is **accepted**.
-- Let in, and the call fails while its provider is withdrawn: a different error, and for an effect the outcome is **unknown**, with its operation number.
-- An embedded store keeps operation numbers together with its notes, so that asking again with the same number after a restart gives the recorded result and stores nothing twice.
-
-**P4. A press on a link or button whose target changes** (proposal). Gowaku's Markdown links and its `Pressable` act on release, with the target that is current then. Tried with `gowakutest`: with the target switched between press and release, both acted on the new one. Proofs 3 and 12 forbid that. A `Listener` around them cannot note the target at the press, because a press taken by the link or button never reaches it. So the workbench gives the widget an identity made from its fixed targets (full ID, instance, generation) with `core.Keyed`. When a target changes, the widget is replaced and the old press ends with it. In the same trial nothing happened on release, and a fresh press acted on the new target. The host's own check of the target stays. Gowaku is not changed.
-
-**P5. Gowaku's Markdown is a module of its own** (proposal). It needs its own `replace` line, at the same commit as the toolkit: `github.com/bankai-tensei/gowaku/markdown` by `github.com/internetisalie/gowaku/markdown` at `v0.3.1-0.20261225120006-954caf34ec12`. The two together build and run. Both ask for Go 1.27.3, so that is the lowest version for the workbench, not 1.27.
-
-**P6. `NOTE-12` in a text that belongs to no instance, when exactly one instance has that note** (proposal). The link opens it directly. The decision covers only the case where more than one has it.
-
-**P7. Proofs 7 and 8 again in the workbench** (proposal). The component host's pull request runs them against its own small test version. The real notes component, server and client come with the first workbench pull request, so both proofs run again there, against that code.
-
-**P8. A component that fails to start** (proposal). The registry then closes everything it had started and returns no registry, while proof 1 needs "Home" to work on. A failing start is contained instead: it takes down its own instance and those that require it, and health reports it.
-
 ## What the workbench is
 
 | Part | Owns | Does not know |
@@ -53,6 +21,28 @@ Checking this brief against the code showed places where the two do not fit, and
 
 There are two kinds of extension. A **Go extension** is chosen when the product is built. A **Lua extension** is loaded while it runs. Both register through the same extension points. A feature may use both: a Go provider for data and effects, a Lua view for what is shown.
 
+## What the component host changes in the supplied registry
+
+The registry at the end of this page is the starting point. Four things in it do not fit this page and are different in the component host.
+
+**Loops.** The registry refuses every loop. The component host refuses only a loop made of required links alone.
+
+- A requirement is marked required or optional. Starting and stopping order follow the required links only.
+- A component gets an optional service as a handle, not as a value. Calls through it are refused until the provider is ready and again once it is withdrawn, so it may not be relied on during start.
+- Withdrawing a provider also withdraws those that require it. Those with an optional link go on, degraded.
+- There are no separate grants. The product's table names, for each service a component takes from another instance, the instance that supplies it. Without that entry nothing outside the instance can be reached, so the entry is the grant.
+- If the provider of an optional link is missing, the plan shows that and the start goes on; a missing required one still stops everything (proof 13).
+
+**Shutdown.** The registry's `Close` and `Disable` wait without limit for calls and stop hooks. Here one deadline covers the whole shutdown, not each component. When it passes, shutdown returns an error naming what is still running. A store is never closed under a running call: its cleanup goes on in the background, still happens once, and the component is not reported as stopped before that. No replacement on the same store starts until then. A stop hook is not told the deadline: the host stops waiting for it, but cannot ask it to hurry.
+
+**An answer that arrives during shutdown.** The registry drops it, also when it is a success, and returns the same error as for a call it never let in. Here the three cases are told apart:
+
+- Never let in: **refused**. Nothing happened.
+- Let in, and the answer arrives: it is delivered as it is, so a saved note is **accepted**.
+- Let in, and the call fails while its provider is withdrawn: a different error, and for an effect the outcome is **unknown**, with its operation number.
+
+**A component that fails to start.** The registry then closes everything it had started and returns no registry. Here the failure is contained: it takes down its own instance and those that require it, and health reports it.
+
 ## Services: in the app or elsewhere
 
 A service has one interface and two ways to provide it. The product chooses per service, from its settings:
@@ -65,7 +55,7 @@ extension ── uses ──► Notes interface ──┬── embedded: compon
 Both are components with a private container and registry. The extension is the same code in both cases and never learns an address. What differs is visible in the interface, not hidden by it:
 
 - **State.** Every service has a health state, such as starting, ready, unreachable or stopped. A panel shows it. Unreachable is never shown as an empty list.
-- **Outcome.** An effect is accepted, refused or unknown. Unknown happens when the answer of a remote service is lost. It carries its own operation number, and asking again uses that same number, the same content and the same provider. The same number with other content is refused.
+- **Outcome.** An effect is accepted, refused or unknown. Unknown happens when the answer of a remote service is lost. It carries its own operation number, and asking again uses that same number, the same content and the same provider. The same number with other content is refused. An embedded store keeps operation numbers together with its notes, so that asking again after a restart gives the recorded result and stores nothing twice.
 - **Changes.** The interface hands out a list with its position and then every change after it, so that an embedded and a remote service are followed in the same way and a reconnect misses nothing. If the position is too old, the service says so and the client starts from a new list.
 - **Lifetime.** The product starts and stops an embedded service. For a remote one it owns only the client; quitting never stops the server.
 - **No silent switch.** If the chosen provider is away, the feature says so. The workbench never falls back to the other kind, and changing the choice never moves an effect that is under way.
@@ -95,7 +85,7 @@ demo
 - A link to a part or to a used service is required or optional. A required one that fails takes its user with it, an optional one makes it degraded. The reason names the node where it started.
 - The state of a component is worked out from what each node it can reach reports **about itself**, never from another component's worked-out state. Otherwise two components that use each other would keep each other degraded after the cause is gone.
 - If a failed node can be reached over a required path and over an optional one, the required one decides.
-- A loop needs at least one optional link. A loop of required links can never start; the plan refuses it (how: P1).
+- A loop needs at least one optional link. A loop of required links can never start; the plan refuses it.
 - A shared service is one node with several links to it.
 - A component reports only for itself and its parts. The application reads the whole graph.
 - Health reports; it does not start, stop or restart anything.
@@ -115,12 +105,13 @@ More about links, since they cross from one extension into another:
 
 - A link is recognised in prose in any view, also in text that another extension shows. Matching is local, on text of bounded length. Code and links the author wrote themselves are left out, overlapping matches are settled the same way every time, and Copy gives the original text.
 - A matcher gets the context of the text read-only, for example to shorten a label. What it returns is a fixed target: the full ID, the service instance and its generation.
-- `NOTE-12` can exist in several instances. The link opens the note of the instance the text belongs to, and the owner of the text names that instance in its context. If the text belongs to none and more than one instance has that note, the link shows the choices and opens nothing by itself; each choice is a fixed target. (Exactly one instance has it: P6.)
-- Links are worked out again when an extension is loaded or unloaded and when a service is bound, replaced or becomes unavailable. A press that began on an old link never opens its replacement (P4).
+- `NOTE-12` can exist in several instances. The link opens the note of the instance the text belongs to, and the owner of the text names that instance in its context. If the text belongs to none and more than one instance has that note, the link shows the choices and opens nothing by itself; each choice is a fixed target. If exactly one instance has it, the link opens it directly.
+- Links are worked out again when an extension is loaded or unloaded and when a service is bound, replaced or becomes unavailable. A press that began on an old link never opens its replacement.
+- Gowaku's Markdown links and its `Pressable` act on release, with the target that is current then, and a `Listener` around them never sees the press. So the workbench gives a link or button an identity made from its fixed targets (full ID, instance, generation) with `core.Keyed`. When a target changes, the widget is replaced and the old press ends with it. The host's own check of the target stays.
 
 ## Rules
 
-- **An extension asks, the host acts.** Anything with an effect outside the window is a request with a fixed target. The host checks that the target is still the one shown, does it once and reports accepted, refused or unknown (during shutdown: P3). An unknown result is never retried by itself. Going somewhere is such a request too: the host opens the owning panel at exactly that record, also when the panel was closed, and changes nothing about the record by doing so.
+- **An extension asks, the host acts.** Anything with an effect outside the window is a request with a fixed target. The host checks that the target is still the one shown, does it once and reports accepted, refused or unknown. An unknown result is never retried by itself. Going somewhere is such a request too: the host opens the owning panel at exactly that record, also when the panel was closed, and changes nothing about the record by doing so.
 - **No lookup across instances.** A missing service is an error in that component, also when another one has a service of the same name.
 - **A late result never changes the view.** A result carries the load and the panel it was asked for. If either is gone, the update of the view is dropped. The outcome of an effect is not: it is kept outside the panel and is there when the panel is opened again.
 - **A failing extension is contained.** Its panel says what failed; the rest works on.
@@ -161,7 +152,7 @@ Everything about the window is tested with the toolkit's own test package, `gowa
 
 1. **First, one check of the place itself:** can a test start a container here? If not, say so and go on; proofs 7 and 8 then run against the server as an ordinary process and are repeated with containers at the review.
 2. Component host with the small embedded and remote test version of `notes` and the command-line program, proofs 1, 2, 7, 8 (without the panel), 10, 11 and 13.
-3. Workbench with the demo's `notes` component, server and client and the Go extension, proofs 3, 4 and 6, and the panel of proof 8 (proofs 7 and 8 again: P7).
+3. Workbench with the demo's `notes` component, server and client and the Go extension, proofs 3, 4 and 6, and the panel of proof 8. Proofs 7 and 8 run again here, against the real `notes` code.
 4. Lua extension, proofs 5 and 12; then proof 9 and the picture.
 
 One pull request for each of 2, 3 and 4: 2 in Glimmer, as a draft, 3 and 4 in the workbench. Nothing is merged by the session.
@@ -172,7 +163,7 @@ The workbench's CI has no access to Glimmer and no token for it. It runs only wh
 
 ## Given
 
-- The component registry of the first product, about 325 lines of Go, at the end of this brief, as the starting point. P1, P2, P3 and P8 say where it has to change.
+- The component registry of the first product, about 325 lines of Go, at the end of this brief, as the starting point. "What the component host changes in the supplied registry" says where it differs.
 - Glimmer for starting and stopping and for containers: a fresh container per component instance, never a clone. Only the product imports Glimmer's process start; the component host says exactly which part of Glimmer it uses, which it had to add and why.
 - `containers` v0.10.0 for the integration tests, from its public repository, in the tests only.
 - The interface toolkit Gowaku and the Lua runtime golua, both from their public forks, unchanged. Something missing there is reported, not patched.
@@ -186,7 +177,7 @@ Trusting a project before running its code, tracing across services, export of t
 - An extension point needs a fifth kind.
 - The extension has to know whether its service is embedded or remote.
 - The workbench would have to know what an extension is about.
-- Go code of the workbench and component host together passes about 3,000 lines without tests.
+- Go code of the workbench and component host together passes about 3,000 lines without tests. The test version of `notes` in Glimmer does not count.
 
 The result is a page: what holds, what does not, what the four extension points look like for the author of an extension, and what is missing in the toolkit. A second page is written for Glimmer: what the component host adds to it, with the example, and what a change in Glimmer would have to look like.
 
@@ -200,14 +191,14 @@ The result is reviewed independently before anything depends on it. Step 2 puts 
 - In Glimmer, branch from the newest version tag. Follow that repository's own instructions, layout, lint and tests. Open a draft pull request; never push to `main`, never tag.
 - In the workbench, work on branches and open pull requests; merge nothing. This page is `docs/step-1.md` there; correct it where the work shows it to be wrong, and say so in the pull request.
 - The workbench is public. No Glimmer source, no private repository content and no credentials go into its files, commits or pull requests.
-- Go modules: `github.com/bankai-tensei/gowaku` is replaced by `github.com/internetisalie/gowaku` at `v0.3.1-0.20261225120006-954caf34ec12`; the Lua runtime is `github.com/internetisalie/golua` at `v0.5.0-internetisalie.7`; `code.internetisalie.net/glimmer` is replaced by the attached folder, `code.internetisalie.net/containers` by `github.com/internetisalie/containers` at `v0.10.0`. Go 1.27, `CGO_ENABLED=0`. For Gowaku's Markdown module and the exact Go version see P5.
+- Go modules: `github.com/bankai-tensei/gowaku` is replaced by `github.com/internetisalie/gowaku` at `v0.3.1-0.20261225120006-954caf34ec12`; the Lua runtime is `github.com/internetisalie/golua` at `v0.5.0-internetisalie.7`; `code.internetisalie.net/glimmer` is replaced by the attached folder, `code.internetisalie.net/containers` by `github.com/internetisalie/containers` at `v0.10.0`. Gowaku's Markdown is a module of its own and needs its own line: `github.com/bankai-tensei/gowaku/markdown` is replaced by `github.com/internetisalie/gowaku/markdown` at the same version as Gowaku. Go 1.27.3 or newer, which both of them ask for, and `CGO_ENABLED=0`.
 - Keep it small. Prefer deleting to adding, and no feature that no proof needs.
 - After each pull request, stop and write five lines: what holds, what surprised you, what is next. Go on without waiting unless one of the stop conditions applies.
 - Report what you saw, not what should be true. A proof that was not run is named as not run.
 
 ## The component registry to start from
 
-This is the code as it was supplied. P1, P2, P3 and P8 propose changes to it; they are not made here.
+This is the code as it was supplied. The changes described further up are not made here.
 
 `component.go`:
 
