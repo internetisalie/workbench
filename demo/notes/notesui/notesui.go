@@ -50,6 +50,7 @@ type Trouble struct {
 
 type extension struct {
 	Options
+	load        *workbench.Load
 	panel       *workbench.Panel
 	newestFirst *workbench.Setting[bool]
 
@@ -61,7 +62,7 @@ type extension struct {
 // New returns the extension for one instance.
 func New(options Options) workbench.Extension {
 	return workbench.Extension{Name: options.Instance, Start: func(l *workbench.Load) error {
-		x := &extension{Options: options}
+		x := &extension{Options: options, load: l}
 		x.newestFirst = workbench.Declare(l, "Newest note first", false)
 		x.panel = l.Panel(workbench.PanelOptions{
 			ID: Panel, Title: x.Instance, Icon: x.Icon, Side: x.Side,
@@ -161,7 +162,8 @@ func (s *viewState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	if x.now.Known && x.now.Err != nil {
 		children = append(children, notice(ctx, "This list may be old."))
 	}
-	children = append(children, basic.Expanded{Child: s.list(ctx)})
+	// A long list scrolls by itself, so that what is below it stays near.
+	children = append(children, basic.ConstrainedBox{MinHeight: 120, MaxHeight: max(120, basic.WindowSizeOf(ctx).H/3), Child: s.list(ctx)})
 	if s.Widget().record != "" {
 		children = append(children, s.editor())
 	}
@@ -169,7 +171,7 @@ func (s *viewState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 		field.Input{Label: "New note", Value: s.draft, OnChange: func(v string) { s.SetState(func() { s.draft = v }) }},
 		basic.HStack(x.panel.Button("Add note", control.ButtonPrimary, x.write("", s.draft, s.added(s.draft)))),
 	)
-	return basic.Column{Cross: layout.CrossStretch, Spacing: theme.Space12, Children: children}
+	return basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Spacing: theme.Space12, Children: children}
 }
 
 // added clears the field once the note is stored, unless something else was typed since. It
@@ -228,7 +230,7 @@ func (s *viewState) list(ctx gowaku.BuildContext) gowaku.Widget {
 		}
 		rows = append(rows, gowaku.Keyed(note.ID, row))
 	}
-	return basic.Scroll{Child: basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Children: rows}}
+	return basic.Scroll{Fit: true, Child: basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Children: rows}}
 }
 
 // editor changes the text of the record that is shown.
@@ -243,6 +245,7 @@ func (s *viewState) editor() gowaku.Widget {
 		text = s.edit.text
 	}
 	return basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Spacing: theme.Space8, Children: []gowaku.Widget{
+		x.load.Prose(x.Instance, note.Text), // with its links, while the field has the source
 		gowaku.Keyed(id, field.Input{Label: "Text of " + id, Value: text, OnChange: func(v string) { s.SetState(func() { s.edit = &edit{text: v} }) }}),
 		basic.HStack(x.panel.Button("Save", control.ButtonNormal, x.write(id, text, s.saved(text, note.Text)))),
 	}}

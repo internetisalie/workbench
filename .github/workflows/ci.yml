@@ -8,7 +8,7 @@ permissions:
 env:
   # Only what works without the component host, which this workflow cannot reach. ./...
   # would fail. Everything else is tested by hand; the pull request names the results.
-  PACKAGES: . ./demo/notes ./demo/notes/notestest ./demo/notes/notesui
+  PACKAGES: . ./luaext ./demo/notes ./demo/notes/notestest ./demo/notes/notesui ./demo/notes/noteslua
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -20,4 +20,4 @@ jobs:
       - run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - run: go vet $PACKAGES
       - run: CGO_ENABLED=0 go build $PACKAGES
-      - run: go test -race $PACKAGES
+      - run: go test -race -count=1 $PACKAGES

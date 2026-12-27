@@ -338,3 +338,24 @@ func TestUnknownAddClearsTheDraft(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 }
+
+// A note that is longer than the window leaves its field and the form in reach.
+func TestLongNoteLeavesTheFormInReach(t *testing.T) {
+	m := with(strings.Repeat("a long note ", 400))
+	w, tt := show(t, m)
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "Text of NOTE-1")
+	heading, _ := tt.FindRole(semantics.RoleHeading, "Work")
+	low := heading.Rect.Center()
+	low.Y += 500
+	tt.ScrollAt(low, 0, -500, 0)
+	tt.Tap("Text of NOTE-1")
+	tt.Tap("Save")
+	tt.Tap("New note")
+	tt.Type("short")
+	tt.Tap("Add note")
+	wait(tt, "NOTE-2 short")
+	for _, warning := range tt.Warnings() {
+		t.Error(warning)
+	}
+}

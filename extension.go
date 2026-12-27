@@ -7,13 +7,16 @@ import (
 
 	"github.com/bankai-tensei/gowaku"
 	"github.com/bankai-tensei/gowaku/paint"
+	"github.com/bankai-tensei/gowaku/widgets/basic"
 	"github.com/bankai-tensei/gowaku/widgets/interact"
 )
 
-// Extension brings panels, commands and settings into a workbench.
+// Extension brings panels, commands, links and settings into a workbench.
 type Extension struct {
 	// Name is unique in a workbench.
 	Name string
+	// Side is where the error is shown if the extension fails before it has a panel.
+	Side Side
 	// Start registers everything the extension has. It must not wait for anything: slow
 	// work goes into Load.Go.
 	Start func(*Load) error
@@ -25,14 +28,18 @@ type Extension struct {
 type Load struct {
 	workbench *Workbench
 	name      string
+	number    int // tells this loading from every other
 	ctx       context.Context
 	cancel    context.CancelFunc
+	side      Side
 	ended     bool
+	failing   bool // it is about to end
 	invalid   error
 
 	panels   []*Panel
 	commands []Command
 	settings []settingRow
+	links    []Link
 }
 
 // Side is the rail that a panel's button is on.
@@ -51,7 +58,8 @@ type PanelOptions struct {
 	Icon  *paint.Path
 	Side  Side
 	// Build draws the panel at a record, which is empty for the panel itself. It must not
-	// do anything else.
+	// do anything else. The panel scrolls, so what Build returns takes the height it needs;
+	// a part that is to fill or scroll by itself needs a height of its own.
 	Build func(record string) gowaku.Widget
 }
 
@@ -61,6 +69,7 @@ type Panel struct {
 	load    *Load
 	count   int
 	record  string
+	scroll  basic.ScrollController
 	// opening is the number of the latest opening. What was asked for in an earlier one
 	// no longer changes the view.
 	opening int
@@ -130,6 +139,9 @@ func (p *Panel) Open(record string) {
 	w := p.load.workbench
 	if !slices.Contains(w.loads, p.load) {
 		return
+	}
+	if record != p.record {
+		p.scroll.JumpTo(0) // the place in one record means nothing in another
 	}
 	p.record = record
 	if !p.shown() {

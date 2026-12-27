@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/internetisalie/workbench"
 	"github.com/internetisalie/workbench/demo/notes"
+	"github.com/internetisalie/workbench/demo/notes/noteslua"
 	"github.com/internetisalie/workbench/demo/notes/notestest"
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
@@ -44,7 +46,7 @@ func window(t *testing.T, s settings, options gowakutest.Options) (*component.Ho
 	host := start(t, s.table()...)
 	w := workbench.New(t.Context(), welcome{})
 	t.Cleanup(w.Close)
-	for _, ext := range extensions(host, s.every) {
+	for _, ext := range extensions(w, host, s) {
 		if err := w.Load(ext); err != nil {
 			t.Fatal(err)
 		}
@@ -242,6 +244,75 @@ func TestFailedStoreInTheWindow(t *testing.T) {
 	}
 }
 
+// The links with the real components, and the script from a file.
+func TestLinksInTheWindow(t *testing.T) {
+	s := files(t)
+	s.script = filepath.Join(t.TempDir(), "links.lua")
+	host, tt := window(t, s, gowakutest.Options{})
+	for _, instance := range []string{work, home} {
+		supply.Of(host, instance).Write(t.Context(), notes.Request{Number: "1", Text: "first in " + instance + ", not NOTE-2"})
+	}
+	command := func(name string) {
+		tt.Key(input.KeyP, input.ModControl|input.ModShift)
+		tt.Type(name)
+		tt.Key(input.KeyEnter, 0)
+	}
+	link := func(label string, want bool) {
+		tt.WaitUntil(func() bool { _, ok := tt.FindRole(semantics.RoleLink, label); return ok == want }, 20*time.Second)
+	}
+	tap := func(label string) {
+		link(label, true)
+		n, _ := tt.FindRole(semantics.RoleLink, label)
+		tt.TapAt(n.Rect.Center())
+	}
+	tt.Tap(noteslua.Name)
+	wait(tt, "links.lua: no such file", true)
+
+	if err := os.WriteFile(s.script, []byte(noteslua.Script), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command("Load links to notes")
+	tt.WaitUntil(func() bool { // it has read both
+		n, ok := tt.FindRole(semantics.RoleButton, noteslua.Name)
+		return ok && n.Value == "2"
+	}, 20*time.Second)
+	tt.Tap(noteslua.Name)
+	tap("NOTE-1")
+	link(home, true)
+	tap(work)
+	wait(tt, "Text of NOTE-1", true)
+	wait(tt, "NOTE-1 first in Work", true)
+	tt.Tap("Close Work")
+	if err := host.Stop(t.Context(), work); err != nil {
+		t.Fatal(err)
+	}
+	link(work, false)          // of the choices
+	tt.WaitUntil(func() bool { // only Home has the note now
+		if _, ok := tt.Find("Close " + home); !ok {
+			tap("NOTE-1")
+		}
+		_, ok := tt.Find("Close " + home)
+		return ok
+	}, 20*time.Second)
+	command("Unload links to notes")
+	wait(tt, noteslua.Name, false)
+}
+
+// Proof 9, the half about the component host.
+func TestComponentHostImportsNoWindow(t *testing.T) {
+	out, err := exec.Command("go", "list", "-deps", "code.internetisalie.net/glimmer/component").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for path := range strings.FieldsSeq(string(out)) {
+		for _, part := range []string{"gowaku", "golua", "workbench"} {
+			if strings.Contains(path, part) {
+				t.Errorf("the component host imports %s", path)
+			}
+		}
+	}
+}
+
 // TestPicture writes a picture of the window to the file DEMO_PICTURE names.
 func TestPicture(t *testing.T) {
 	path := os.Getenv("DEMO_PICTURE")
@@ -251,17 +322,21 @@ func TestPicture(t *testing.T) {
 	s := files(t)
 	s.shared = "http://127.0.0.1:1" // nobody is there
 	host, tt := window(t, s, gowakutest.Options{Scale: 2})
-	for i, text := range []string{"Water the plants", "Send the report on Friday", "Call the bank"} {
+	for i, text := range []string{"Water the plants", "Send the report on Friday", "Call the bank, then go on with NOTE-2"} {
 		supply.Of(host, work).Write(t.Context(), notes.Request{Number: string(rune('1' + i)), Text: text})
 	}
-	wait(tt, "Work", true)
-	tt.Tap("Work")
-	tt.Tap("Shared")
+	for i, text := range []string{"Buy paint", "Paint the door, see NOTE-1"} {
+		supply.Of(host, home).Write(t.Context(), notes.Request{Number: string(rune('1' + i)), Text: text})
+	}
+	wait(tt, work, true)
+	tt.Tap(work)
 	wait(tt, "NOTE-3 Call the bank", true)
-	wait(tt, "Shared is unreachable", true)
-	tt.Tap("NOTE-2 Send the report on Friday")
-	tt.Tap("Save")
-	wait(tt, "waiting for an answer", false)
-	wait(tt, "Dismiss", false)
+	tt.Tap("NOTE-3 Call the bank, then go on with NOTE-2")
+	tt.Tap(noteslua.Name)
+	wait(tt, "NOTE-2 in Home", true)
+	n, _ := tt.FindRole(semantics.RoleLink, "NOTE-1") // the first is in the text of no instance
+	tt.TapAt(n.Rect.Center())
+	wait(tt, "NOTE-1 is in:", true)
+	tt.Unhover()
 	tt.SaveScreenshot(path)
 }

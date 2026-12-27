@@ -24,6 +24,10 @@ const (
 	panelWidth = 340
 )
 
+// MinSize is the smallest window, for gowaku.App.MinSize: both rails, a panel on each side
+// and something of what is between them.
+var MinSize = geom.Size{W: 2*(railWidth+panelWidth) + 200, H: 480}
+
 // Window returns the content of the window, for gowaku.App.Home. Use it once at a time.
 func (w *Workbench) Window() gowaku.Widget { return window{workbench: w} }
 
@@ -107,8 +111,12 @@ func (b railButton) Build(ctx gowaku.BuildContext) gowaku.Widget {
 			ground = th.Color.Fill
 		}
 		return interact.FocusRing{Visible: s.FocusVisible, Radius: th.Radius.Control, Child: basic.Container{
-			Color: ground, Radius: th.Radius.Control, Padding: geom.All(theme.Space6),
-			Child: control.Badge{Count: p.count, Child: basic.Icon{Path: p.options.Icon, Color: th.Color.Ink2}},
+			Color: ground, Radius: th.Radius.Control,
+			// The count stays inside the button, since the edge of the window may be beside it.
+			Child: basic.Stack{Children: []gowaku.Widget{
+				basic.Pad(theme.Space6, basic.Icon{Path: p.options.Icon, Color: th.Color.Ink2}),
+				basic.Positioned{AnchorRight: true, Child: control.Badge{Count: p.count}},
+			}},
 		}}
 	}}
 	if p.count > 0 {
@@ -164,12 +172,12 @@ func (s *panelFrameState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 				Child: basic.Text{Content: p.options.Title, Style: th.Text.Title.WithMaxLines(1)}}},
 			control.Button{Label: "Close " + p.options.Title, Icon: icons.Close(), HideLabel: true, Style: control.ButtonQuiet, OnPress: s.close},
 		}},
-		basic.Expanded{Child: core.ErrorBoundary{
+		basic.Expanded{Child: basic.Scroll{Controller: &p.scroll, Child: core.ErrorBoundary{
 			Child: panelBody{panel: p, record: p.record},
 			Fallback: func(cause core.Panic) core.Widget {
 				return failure{name: p.options.Title, reason: cause.String()}
 			},
-		}},
+		}}},
 	}
 	if requests := w.requests[p.key()]; len(requests) > 0 {
 		var views []gowaku.Widget
@@ -208,10 +216,10 @@ type failure struct {
 
 func (f failure) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	th := basic.ThemeOf(ctx)
-	return basic.Scroll{Child: column(
+	return column(
 		basic.Text{Content: f.name + " has failed.", Style: th.Text.Headline.WithColor(th.Color.Danger)},
 		basic.Text{Content: f.reason},
-	)}
+	)
 }
 
 // requestView shows how a request stands.

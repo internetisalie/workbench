@@ -668,3 +668,88 @@ func TestSettingsAndCount(t *testing.T) {
 	}
 	check()
 }
+
+// The smallest window shows both rails and what is on them.
+func TestSmallestWindow(t *testing.T) {
+	w := workbench.New(t.Context(), basic.Text{Content: "home"})
+	broken := func(name string, side workbench.Side) {
+		if w.Load(workbench.Extension{Name: name, Side: side, Start: func(*workbench.Load) error { return errors.New("no luck") }}) == nil {
+			t.Fatal("Load hides the error")
+		}
+	}
+	broken("Left one", workbench.Left)
+	broken("Right one", workbench.Right)
+	r := new(records)
+	if err := w.Load(r.extension("Files", workbench.Right)); err != nil {
+		t.Fatal(err)
+	}
+	r.panel.SetCount(1234)
+	size := workbench.MinSize
+	tt := gowakutest.New(t, w.Window(), gowakutest.Options{Width: size.W, Height: size.H, Fonts: [][]byte{goregular.TTF}})
+	tt.Tap("Left one")
+	tt.Tap("Right one")
+	left, _ := tt.FindRole(semantics.RoleButton, "Left one")
+	right, _ := tt.FindRole(semantics.RoleButton, "Files")
+	count, ok := tt.Find("99+")
+	if !ok || left.Rect.X > 48 || right.Rect.X < size.W-48 || right.Rect.X+right.Rect.W > size.W ||
+		count.Rect.X < right.Rect.X || count.Rect.X+count.Rect.W > right.Rect.X+right.Rect.W || count.Rect.Y < right.Rect.Y {
+		t.Fatal(tt.Dump())
+	}
+	tt.Tap("Close Left one")
+	tt.Tap("Close Right one")
+	for _, warning := range tt.Warnings() {
+		t.Error(warning)
+	}
+}
+
+func TestPanelScrolls(t *testing.T) {
+	pressed := false
+	_, tt := open(t, workbench.Extension{Name: "Long", Start: func(l *workbench.Load) error {
+		l.Panel(workbench.PanelOptions{ID: "main", Title: "Long", Icon: icons.File(), Build: func(string) gowaku.Widget {
+			return basic.VStack(basic.SizedBox{Height: 3000}, control.Button{Label: "Last", OnPress: func() { pressed = true }})
+		}})
+		return nil
+	}})
+	tt.Tap("Long")
+	title, _ := tt.FindRole(semantics.RoleHeading, "Long")
+	below := title.Rect.Center()
+	below.Y += 100
+	tt.ScrollAt(below, 0, -100, 0)
+	tt.Tap("Last")
+	if !pressed {
+		t.Fatal("the end of the panel is out of reach")
+	}
+	tt.Tap("Close Long") // which did not scroll away
+}
+
+// Another record starts at its top, and the same one stays where it is.
+func TestAnotherRecordStartsAtItsTop(t *testing.T) {
+	var panel *workbench.Panel
+	_, tt := open(t, workbench.Extension{Name: "Long", Start: func(l *workbench.Load) error {
+		panel = l.Panel(workbench.PanelOptions{ID: "main", Title: "Long", Icon: icons.File(), Build: func(record string) gowaku.Widget {
+			return basic.VStack(basic.Text{Content: "top of " + record}, basic.SizedBox{Height: 3000})
+		}})
+		return nil
+	}})
+	top := func(record string) float32 {
+		t.Helper()
+		panel.Open(record)
+		tt.Settle()
+		n, ok := tt.Find("top of " + record)
+		if !ok {
+			t.Fatal(tt.Dump())
+		}
+		return n.Rect.Y
+	}
+	start := top("A")
+	title, _ := tt.FindRole(semantics.RoleHeading, "Long")
+	below := title.Rect.Center()
+	below.Y += 100
+	tt.ScrollAt(below, 0, -100, 0)
+	if y := top("A"); y >= start {
+		t.Errorf("A went back to its top, %v", y)
+	}
+	if y := top("B"); y != start {
+		t.Errorf("B starts at %v, want %v", y, start)
+	}
+}

@@ -1,6 +1,6 @@
 // Package workbench is a window that extensions fill. It owns the two rails, the panels
-// beside them, the commands, the settings and the requests, and knows nothing about what
-// an extension is for.
+// beside them, the commands, the links, the settings and the requests, and knows nothing
+// about what an extension is for.
 //
 // Everything here belongs to the goroutine that builds the window, except Load.Update and
 // Load.Go, which any goroutine may call. An extension's code that fails, by an error or a
@@ -9,6 +9,7 @@ package workbench
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -28,6 +29,8 @@ type Workbench struct {
 	loads   []*Load
 	open    [2]*Panel // by Side
 	opening int       // numbers each opening of a panel
+	loading int       // numbers each loading of an extension
+	secret  string    // in the addresses of links
 	// These outlive panels and loads. They are kept by extension and panel or setting.
 	requests map[string][]*request
 	values   map[string]any
@@ -39,7 +42,7 @@ type Workbench struct {
 
 // New returns a workbench with home in the middle of its window. Requests run under ctx.
 func New(ctx context.Context, home gowaku.Widget) *Workbench {
-	w := &Workbench{ctx: ctx, home: home, requests: map[string][]*request{}, values: map[string]any{}}
+	w := &Workbench{ctx: ctx, home: home, secret: rand.Text(), requests: map[string][]*request{}, values: map[string]any{}}
 	_ = w.Load(settingsExtension(w)) // a failure shows in its panel, like any other
 	return w
 }
@@ -50,7 +53,8 @@ func (w *Workbench) Load(ext Extension) error {
 	if w.find(ext.Name) != nil {
 		return fmt.Errorf("extension %q is already loaded", ext.Name)
 	}
-	l := &Load{workbench: w, name: ext.Name}
+	w.loading++
+	l := &Load{workbench: w, name: ext.Name, number: w.loading, side: ext.Side}
 	l.ctx, l.cancel = context.WithCancel(w.ctx)
 	w.loads = append(w.loads, l)
 	err := contain(func() error { return ext.Start(l) })
@@ -164,9 +168,9 @@ func (l *Load) fail(err error) {
 	}
 	slog.Error("An extension failed", "extension", l.name, "error", err)
 	l.end()
-	l.commands, l.settings = nil, nil
+	l.commands, l.settings, l.links = nil, nil, nil
 	if len(l.panels) == 0 {
-		l.panels = []*Panel{{options: PanelOptions{ID: "failed", Title: l.name}, load: l}}
+		l.panels = []*Panel{{options: PanelOptions{ID: "failed", Title: l.name, Side: l.side}, load: l}}
 	}
 	for _, p := range l.panels {
 		p.options.Icon, p.count = icons.Warning(), 0

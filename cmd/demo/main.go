@@ -9,10 +9,12 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
 	"github.com/internetisalie/workbench"
+	"github.com/internetisalie/workbench/demo/notes/noteslua"
 	"github.com/internetisalie/workbench/demo/notes/notesui"
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
@@ -28,6 +30,7 @@ import (
 // settings are what the user chooses when starting the demo.
 type settings struct {
 	work, home, shared string
+	script             string // a file, or empty for the one built in
 	every              time.Duration
 }
 
@@ -47,9 +50,9 @@ func (s settings) table() []component.Row {
 	return append(rows, supply.InFile(shared, s.shared, "-shared is a file"))
 }
 
-// extensions has one panel for each instance.
-func extensions(host *component.Host, every time.Duration) []workbench.Extension {
-	var all []workbench.Extension
+// extensions has one panel for each instance, and what loads the extension in Lua.
+func extensions(w *workbench.Workbench, host *component.Host, s settings) []workbench.Extension {
+	all := []workbench.Extension{scripts(w, host, s)}
 	picture := map[string]*paint.Path{work: icons.Document(), home: icons.Home(), shared: shareIcon()}
 	for i, instance := range []string{work, home, shared} {
 		side := workbench.Left
@@ -57,7 +60,7 @@ func extensions(host *component.Host, every time.Duration) []workbench.Extension
 			side = workbench.Right
 		}
 		all = append(all, notesui.New(notesui.Options{
-			Instance: instance, Icon: picture[instance], Notes: supply.Of(host, instance), Side: side, Every: every,
+			Instance: instance, Icon: picture[instance], Notes: supply.Of(host, instance), Side: side, Every: s.every,
 			Shortcut: interact.Shortcut{Key: input.Key1 + input.KeyCode(i), Modifiers: input.ModControl},
 			Trouble: func() notesui.Trouble {
 				view := supply.Health(host, instance)
@@ -69,6 +72,33 @@ func extensions(host *component.Host, every time.Duration) []workbench.Extension
 		}))
 	}
 	return all
+}
+
+// scripts loads the extension in Lua, and has commands to do so again and to unload it.
+func scripts(w *workbench.Workbench, host *component.Host, s settings) workbench.Extension {
+	var instances []noteslua.Instance
+	for _, name := range []string{work, home, shared} {
+		instances = append(instances, noteslua.Instance{Name: name, Notes: supply.Of(host, name)})
+	}
+	load := func() {
+		source := noteslua.Script
+		if s.script != "" {
+			content, err := os.ReadFile(s.script)
+			if err != nil {
+				source = fmt.Sprintf("error(%q)", err) // its panel shows it
+			} else {
+				source = string(content)
+			}
+		}
+		w.Unload(noteslua.Name)
+		_ = w.Load(noteslua.New(source, s.every, instances...)) // its panel shows the error
+	}
+	return workbench.Extension{Name: "Scripts", Start: func(l *workbench.Load) error {
+		l.Command(workbench.Command{Name: "Load links to notes", Run: load})
+		l.Command(workbench.Command{Name: "Unload links to notes", Run: func() { w.Unload(noteslua.Name) }})
+		l.Update(load) // once the window is there
+		return nil
+	}}
 }
 
 // shareIcon is three points, one linked to the other two. The toolkit has no such icon.
@@ -86,6 +116,7 @@ func main() {
 	flag.StringVar(&s.work, "work", "work.notes", "file of the notes of Work")
 	flag.StringVar(&s.home, "home", "home.notes", "file of the notes of Home")
 	flag.StringVar(&s.shared, "shared", "http://127.0.0.1:7070", "address of the server, or file, of the notes of Shared")
+	flag.StringVar(&s.script, "script", "", "file of a script to use instead of the built-in links to notes")
 	plan := flag.Bool("plan", false, "print what supplies each service, and start nothing")
 	flag.Parse()
 	s.every = 2 * time.Second
@@ -110,18 +141,21 @@ func run(ctx context.Context, table *component.Plan, s settings) (err error) {
 	defer func() { err = errors.Join(err, host.Close(ctx)) }()
 	w := workbench.New(ctx, welcome{})
 	defer w.Close()
-	for _, ext := range extensions(host, s.every) {
+	for _, ext := range extensions(w, host, s) {
 		_ = w.Load(ext) // its panel shows the error
 	}
-	return gowaku.Run(gowaku.App{Title: "Workbench demo", Width: 1200, Height: 760, Home: w.Window()})
+	return gowaku.Run(gowaku.App{Title: "Workbench demo", Width: 1200, Height: 760, MinSize: workbench.MinSize, Home: w.Window()})
 }
 
 type welcome struct{ gowaku.StatelessBase }
 
 func (welcome) Build(ctx gowaku.BuildContext) gowaku.Widget {
-	th := basic.ThemeOf(ctx)
+	th, control := basic.ThemeOf(ctx), "Ctrl"
+	if runtime.GOOS == "darwin" {
+		control = "Cmd"
+	}
 	return basic.Center{Child: basic.VStack(
 		basic.Text{Content: "Workbench demo", Style: th.Text.LargeTitle},
-		basic.Text{Content: "Ctrl+1, 2 and 3 open the notes. Ctrl+Shift+P finds every command."},
+		basic.Text{Content: fmt.Sprintf("%[1]s+1, 2 and 3 open the notes. %[1]s+Shift+P finds every command.", control)},
 	)}
 }
