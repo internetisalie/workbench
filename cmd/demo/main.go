@@ -18,7 +18,9 @@ import (
 
 	"code.internetisalie.net/glimmer/component"
 	"github.com/bankai-tensei/gowaku"
+	"github.com/bankai-tensei/gowaku/icons"
 	"github.com/bankai-tensei/gowaku/input"
+	"github.com/bankai-tensei/gowaku/paint"
 	"github.com/bankai-tensei/gowaku/widgets/basic"
 	"github.com/bankai-tensei/gowaku/widgets/interact"
 )
@@ -48,24 +50,35 @@ func (s settings) table() []component.Row {
 // extensions has one panel for each instance.
 func extensions(host *component.Host, every time.Duration) []workbench.Extension {
 	var all []workbench.Extension
+	picture := map[string]*paint.Path{work: icons.Document(), home: icons.Home(), shared: shareIcon()}
 	for i, instance := range []string{work, home, shared} {
 		side := workbench.Left
 		if instance == shared {
 			side = workbench.Right
 		}
 		all = append(all, notesui.New(notesui.Options{
-			Instance: instance, Notes: supply.Of(host, instance), Side: side, Every: every,
+			Instance: instance, Icon: picture[instance], Notes: supply.Of(host, instance), Side: side, Every: every,
 			Shortcut: interact.Shortcut{Key: input.Key1 + input.KeyCode(i), Modifiers: input.ModControl},
-			Trouble: func() string {
+			Trouble: func() notesui.Trouble {
 				view := supply.Health(host, instance)
 				if view.State == component.Ready {
-					return ""
+					return notesui.Trouble{}
 				}
-				return strings.TrimSuffix(string(view.State)+": "+view.Reason, ": ")
+				return notesui.Trouble{State: string(view.State), Details: view.Reason}
 			},
 		}))
 	}
 	return all
+}
+
+// shareIcon is three points, one linked to the other two. The toolkit has no such icon.
+func shareIcon() *paint.Path {
+	path, err := paint.ParseSVGPath("M5.58 11.23L17.58 4.73L18.42 6.27L6.42 12.77Z M6.42 11.23L18.42 17.73L17.58 19.27L5.58 12.77Z" +
+		"M3 12a3 3 0 0 1 6 0a3 3 0 0 1 -6 0Z M15 5.5a3 3 0 0 1 6 0a3 3 0 0 1 -6 0Z M15 18.5a3 3 0 0 1 6 0a3 3 0 0 1 -6 0Z")
+	if err != nil {
+		panic(err) // the text above is wrong
+	}
+	return path
 }
 
 func main() {

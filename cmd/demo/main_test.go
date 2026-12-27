@@ -90,12 +90,18 @@ func TestLostAnswerInTheWindow(t *testing.T) {
 	wait(tt, "There are no notes.", true)
 	add("first")
 	wait(tt, "NOTE-1 first", true)
-	wait(tt, "accepted", true)
+	wait(tt, "waiting for an answer", false)
+	wait(tt, "Dismiss", false)
 
 	line.LoseNextAnswer()
 	add("second")
 	wait(tt, "unknown: ", true)
 	wait(tt, "Shared is unreachable", true)
+	wait(tt, "Shared/connection", false)
+	tt.Tap("Details")
+	wait(tt, "Shared/connection", true)
+	tt.Tap("Hide details")
+	wait(tt, "Shared/connection", false)
 	wait(tt, "This list may be old.", true)
 	wait(tt, "NOTE-1 first", true)
 	if n := notestest.Count(list(t, server, "Server"), "second"); n != 1 {
@@ -122,7 +128,8 @@ func TestLostAnswerInTheWindow(t *testing.T) {
 	wait(tt, "This list may be old.", false)
 	wait(tt, "unknown: ", true) // nobody asked again
 	tt.Tap("Ask again")
-	wait(tt, "accepted", true)
+	wait(tt, "waiting for an answer", false)
+	wait(tt, "Dismiss", false)
 	if n := notestest.Count(list(t, server, "Server"), "second"); n != 1 {
 		t.Fatalf("stored %d times", n)
 	}
@@ -134,7 +141,9 @@ func TestFailedStoreInTheWindow(t *testing.T) {
 	s.work = filepath.Join(s.work, "missing", "work")
 	_, tt := window(t, s, gowakutest.Options{})
 	tt.Key(input.Key1, input.ModControl)
-	wait(tt, "Work is failed: Work/store: failed", true)
+	wait(tt, "Work is failed", true)
+	tt.Tap("Details")
+	wait(tt, "Work/store: failed", true)
 	tt.Tap("New note")
 	tt.Type("lost")
 	tt.Tap("Add note")
@@ -165,6 +174,7 @@ func TestPicture(t *testing.T) {
 	wait(tt, "Shared is unreachable", true)
 	tt.Tap("NOTE-2 Send the report on Friday")
 	tt.Tap("Save")
-	wait(tt, "accepted", true)
+	wait(tt, "waiting for an answer", false)
+	wait(tt, "Dismiss", false)
 	tt.SaveScreenshot(path)
 }

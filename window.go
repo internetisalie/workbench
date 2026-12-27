@@ -223,7 +223,7 @@ func (v requestView) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	if q.canRepeat() {
 		buttons = append(buttons, control.Button{Label: "Ask again", Hint: q.Title, Size: control.ButtonSmall, OnPress: func() { w.run(q) }})
 	}
-	if q.Outcome != pending {
+	if q.Outcome == Refused || q.Outcome == Unknown {
 		buttons = append(buttons, control.Button{Label: "Dismiss", Hint: q.Title, Size: control.ButtonSmall, Style: control.ButtonQuiet,
 			OnPress: func() { w.dismiss(q) }})
 	}

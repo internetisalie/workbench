@@ -31,8 +31,9 @@ type Result struct {
 }
 
 // Request asks the workbench for an effect outside the window. An extension describes it;
-// the workbench does it, once, and shows the outcome in the panel. The outcome is kept
-// while the panel is closed.
+// the workbench does it, once. A refused or unknown outcome stays in the panel until the user
+// dismisses it. An accepted one is shown only if the panel was closed when it came, the next
+// time the panel is open.
 type Request struct {
 	// Title says what is asked for. It is shown with the outcome.
 	Title string
@@ -135,6 +136,9 @@ func (w *Workbench) run(q *request) {
 
 func (w *Workbench) answer(q *request, result Result) {
 	q.Result = result
+	if q.Outcome == Accepted && q.panel.shown() {
+		w.dismiss(q)
+	}
 	if p := q.panel; q.Then != nil && p.shown() && p.opening == q.opening {
 		p.load.call(func() { q.Then(result) })
 	}
@@ -142,6 +146,12 @@ func (w *Workbench) answer(q *request, result Result) {
 
 // canRepeat is false once the provider that q was meant for is gone.
 func (q *request) canRepeat() bool { return q.Outcome == Unknown && !q.panel.load.ended }
+
+// forget drops the requests of the panel that were accepted.
+func (p *Panel) forget() {
+	requests := p.load.workbench.requests
+	requests[p.key()] = slices.DeleteFunc(requests[p.key()], func(q *request) bool { return q.Outcome == Accepted })
+}
 
 func (w *Workbench) dismiss(q *request) {
 	key := q.panel.key()

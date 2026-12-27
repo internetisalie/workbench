@@ -73,10 +73,8 @@ func (w *Workbench) Unload(name string) {
 		return
 	}
 	l.end()
-	for side, p := range w.open {
-		if p != nil && p.load == l {
-			w.open[side] = nil
-		}
+	for _, p := range l.panels {
+		p.Close()
 	}
 	w.loads = slices.DeleteFunc(w.loads, func(other *Load) bool { return other == l })
 	w.changed()

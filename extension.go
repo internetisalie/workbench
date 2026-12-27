@@ -133,6 +133,9 @@ func (p *Panel) Open(record string) {
 	}
 	p.record = record
 	if !p.shown() {
+		if previous := w.open[p.Side]; previous != nil {
+			previous.Close()
+		}
 		w.opening++
 		p.opening = w.opening
 		w.open[p.Side] = p
@@ -143,6 +146,7 @@ func (p *Panel) Open(record string) {
 // Close hides the panel. It opens again at the same record.
 func (p *Panel) Close() {
 	if p.shown() {
+		p.forget()
 		p.load.workbench.open[p.Side] = nil
 		p.load.workbench.changed()
 	}

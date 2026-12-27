@@ -13,6 +13,7 @@ import (
 	"github.com/internetisalie/workbench/demo/notes/notesui"
 
 	"github.com/bankai-tensei/gowaku/gowakutest"
+	"github.com/bankai-tensei/gowaku/icons"
 	"github.com/bankai-tensei/gowaku/input"
 	"github.com/bankai-tensei/gowaku/semantics"
 	"github.com/bankai-tensei/gowaku/widgets/basic"
@@ -89,7 +90,7 @@ func show(t *testing.T, service notes.Notes) (*workbench.Workbench, *gowakutest.
 	w := workbench.New(t.Context(), basic.Text{Content: "home"})
 	t.Cleanup(w.Close)
 	err := w.Load(notesui.New(notesui.Options{
-		Instance: "Work", Notes: service, Trouble: func() string { return "" },
+		Instance: "Work", Notes: service, Icon: icons.Document(), Trouble: func() notesui.Trouble { return notesui.Trouble{} },
 		Shortcut: interact.Shortcut{Key: input.Key1, Modifiers: input.ModControl}, Every: time.Millisecond,
 	}))
 	if err != nil {
@@ -135,7 +136,8 @@ func TestListCountAndAdd(t *testing.T) {
 	tt.Type("three")
 	tt.Tap("Add note")
 	wait(tt, "NOTE-3 three")
-	wait(tt, "accepted")
+	gone(t, tt, "accepted")
+	gone(t, tt, "Dismiss")
 	if n, _ := tt.FindRole(semantics.RoleTextField, "New note"); n.Value != "" {
 		t.Fatalf("the field still has %q", n.Value)
 	}
@@ -174,7 +176,8 @@ func TestNoteReplacedDuringPress(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 	tt.Tap("Save")
-	wait(tt, "accepted")
+	wait(tt, "NOTE-2 two")
+	tt.WaitUntil(func() bool { _, ok := tt.Find("waiting for an answer"); return !ok }, 0)
 	if r := m.written(); len(r) != 1 || r[0].ID != "NOTE-2" || r[0].Text != "two" {
 		t.Fatalf("%+v", r)
 	}

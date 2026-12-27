@@ -15,6 +15,7 @@ import (
 	"github.com/bankai-tensei/gowaku/geom"
 	"github.com/bankai-tensei/gowaku/icons"
 	"github.com/bankai-tensei/gowaku/layout"
+	"github.com/bankai-tensei/gowaku/paint"
 	"github.com/bankai-tensei/gowaku/semantics"
 	"github.com/bankai-tensei/gowaku/theme"
 	"github.com/bankai-tensei/gowaku/widgets/basic"
@@ -30,14 +31,21 @@ const Panel = "notes"
 type Options struct {
 	// Instance names the extension and its panel.
 	Instance string
+	Icon     *paint.Path
 	Notes    notes.Notes
-	// Trouble says what is wrong with the instance, or nothing if it is ready. Any
-	// goroutine may call it.
-	Trouble  func() string
+	// Trouble says what is wrong with the instance. Any goroutine may call it.
+	Trouble  func() Trouble
 	Side     workbench.Side
 	Shortcut interact.Shortcut
 	// Every is how often Trouble is asked, and an unreachable service is tried again.
 	Every time.Duration
+}
+
+// Trouble is empty while an instance is ready.
+type Trouble struct {
+	State string // one word, such as unreachable
+	// Details is the technical reason. The panel shows it on request.
+	Details string
 }
 
 type extension struct {
@@ -47,7 +55,7 @@ type extension struct {
 
 	// for the window's goroutine
 	now     notes.Following
-	trouble string
+	trouble Trouble
 }
 
 // New returns the extension for one instance.
@@ -56,7 +64,7 @@ func New(options Options) workbench.Extension {
 		x := &extension{Options: options}
 		x.newestFirst = workbench.Declare(l, "Newest note first", false)
 		x.panel = l.Panel(workbench.PanelOptions{
-			ID: Panel, Title: x.Instance, Icon: icons.Document(), Side: x.Side,
+			ID: Panel, Title: x.Instance, Icon: x.Icon, Side: x.Side,
 			Build: func(record string) gowaku.Widget { return view{x: x, record: record} },
 		})
 		l.Command(workbench.Command{Name: "Show " + x.Instance, Shortcut: x.Shortcut, Run: func() { x.panel.Open("") }})
@@ -74,7 +82,7 @@ func New(options Options) workbench.Extension {
 }
 
 func (x *extension) watch(ctx context.Context, l *workbench.Load) {
-	last := ""
+	var last Trouble
 	for ctx.Err() == nil {
 		if trouble := x.Trouble(); trouble != last {
 			last = trouble
@@ -111,8 +119,9 @@ type view struct {
 
 type viewState struct {
 	gowaku.StateOf[view]
-	draft string  // of a new note
-	edit  *string // the new text of the record, or nil if it was not touched
+	details bool    // whether those of the trouble are shown
+	draft   string  // of a new note
+	edit    *string // the new text of the record, or nil if it was not touched
 }
 
 func (view) CreateState() gowaku.State { return &viewState{} }
@@ -126,8 +135,8 @@ func (s *viewState) DidUpdateWidget(old gowaku.Widget) {
 func (s *viewState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	x := s.Widget().x
 	children := []gowaku.Widget{}
-	if x.trouble != "" {
-		children = append(children, notice(ctx, x.Instance+" is "+x.trouble))
+	if x.trouble.State != "" {
+		children = append(children, s.troubleNotice(ctx))
 	}
 	if x.now.Known && x.now.Err != nil {
 		children = append(children, notice(ctx, "This list may be old."))
@@ -206,6 +215,22 @@ func (s *viewState) editor() gowaku.Widget {
 		gowaku.Keyed(id, field.Input{Label: "Text of " + id, Value: text, OnChange: func(v string) { s.SetState(func() { s.edit = &v }) }}),
 		basic.HStack(x.panel.Button("Save", control.ButtonNormal, x.write(id, text, nil))),
 	}}
+}
+
+func (s *viewState) troubleNotice(ctx gowaku.BuildContext) gowaku.Widget {
+	x := s.Widget().x
+	children := []gowaku.Widget{notice(ctx, x.Instance+" is "+x.trouble.State)}
+	if x.trouble.Details != "" {
+		link := control.Link{Label: "Details", OnPress: func() { s.SetState(func() { s.details = !s.details }) }}
+		if s.details {
+			link.Label = "Hide details"
+		}
+		children = append(children, link)
+		if s.details {
+			children = append(children, basic.Text{Content: x.trouble.Details, Style: basic.ThemeOf(ctx).Text.Caption})
+		}
+	}
+	return basic.Column{Size: layout.MainMin, Spacing: theme.Space4, Children: children}
 }
 
 func notice(ctx gowaku.BuildContext, message string) gowaku.Widget {

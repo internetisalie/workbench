@@ -41,6 +41,15 @@ func sees(t *testing.T, tt *gowakutest.Tester, label string, want bool) {
 	}
 }
 
+// answered waits until a request was accepted, which leaves nothing behind.
+func answered(t *testing.T, tt *gowakutest.Tester) {
+	t.Helper()
+	tt.WaitUntil(func() bool { _, ok := tt.Find("waiting for an answer"); return !ok }, 0)
+	for _, label := range []string{"accepted", "Dismiss", "Ask again"} {
+		sees(t, tt, label, false)
+	}
+}
+
 // containing reports whether some node's label contains part.
 func containing(tt *gowakutest.Tester, part string) bool {
 	_, ok := tt.FindFunc(func(n *gowakutest.Node) bool { return strings.Contains(n.Label, part) })
@@ -99,7 +108,7 @@ func TestTargetReplacedDuringPress(t *testing.T) {
 	}
 
 	tt.Tap("Write")
-	tt.WaitUntil(func() bool { _, ok := tt.Find("accepted"); return ok }, 0)
+	answered(t, tt)
 	if r.writes.Load() != 1 || r.target.Load() != "B" {
 		t.Fatalf("a fresh press wrote %d times, to %v", r.writes.Load(), r.target.Load())
 	}
@@ -114,6 +123,8 @@ func TestRequestForWhatIsNotShownIsRefused(t *testing.T) {
 	r.panel.Submit(old)
 	tt.Settle()
 	sees(t, tt, "refused: A is no longer shown", true)
+	tt.Tap("Dismiss")
+	sees(t, tt, "refused: A is no longer shown", false)
 
 	r.panel.Open("A")
 	r.panel.Close()
@@ -152,6 +163,10 @@ func TestAnswerAfterThePanelWasClosed(t *testing.T) {
 	sees(t, tt, "Close Files", false)
 	tt.Tap("Files")
 	tt.WaitUntil(func() bool { _, ok := tt.Find("accepted"); return ok }, 0)
+	sees(t, tt, "Dismiss", false)
+	tt.Tap("Close Files")
+	tt.Tap("Files")
+	sees(t, tt, "accepted", false)
 	sees(t, tt, "Files shows A", true)
 	if n := r.writes.Load(); n != 1 {
 		t.Fatalf("%d writes, want 1", n)
@@ -180,12 +195,10 @@ func TestUnknownIsRepeatedOnlyOnRequest(t *testing.T) {
 	tt.Tap("Ask again")
 	shows("unknown: not let in")
 	tt.Tap("Ask again")
-	shows("accepted")
+	answered(t, tt)
 	if len(numbers) != 3 || numbers[0] != numbers[1] || numbers[1] != numbers[2] || r.target.Load() != "A" {
 		t.Fatalf("numbers %v, target %v", numbers, r.target.Load())
 	}
-	tt.Tap("Dismiss")
-	sees(t, tt, "accepted", false)
 }
 
 // Proof 6: while starting, while drawing, and in what the host calls later.
@@ -242,7 +255,7 @@ func TestFailingExtensionIsContained(t *testing.T) {
 	sees(t, tt, "home", true)
 	tt.Tap("Files")
 	tt.Tap("Write")
-	tt.WaitUntil(func() bool { _, ok := tt.Find("accepted"); return ok }, 0)
+	answered(t, tt)
 }
 
 func TestUnloadTakesEverythingAway(t *testing.T) {
