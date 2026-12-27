@@ -1,0 +1,207 @@
+package supply_test
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"github.com/internetisalie/workbench/demo/notes"
+	"github.com/internetisalie/workbench/demo/notes/notestest"
+	"github.com/internetisalie/workbench/demo/notes/supply"
+
+	"code.internetisalie.net/glimmer/component"
+)
+
+const every = 20 * time.Millisecond
+
+func start(t *testing.T, rows ...component.Row) *component.Host {
+	t.Helper()
+	host, err := component.Start(t.Context(), component.NewPlan(rows...), component.Options{Name: "test"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := host.Close(context.Background()); err != nil {
+			t.Error(err)
+		}
+	})
+	return host
+}
+
+func file(t *testing.T) string { return filepath.Join(t.TempDir(), "notes") }
+
+// serve runs a server in this process.
+func serve(t *testing.T, listen, path string) (address string, stop func()) {
+	t.Helper()
+	host := start(t, supply.InFile("Server", path, ""))
+	listener, err := net.Listen("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &http.Server{Handler: supply.Handler(supply.Of(host, "Server"))}
+	go func() { _ = server.Serve(listener) }()
+	stop = func() {
+		_ = server.Close()
+		_ = host.Close(context.Background())
+	}
+	t.Cleanup(stop)
+	return "http://" + listener.Addr().String(), stop
+}
+
+func state(t *testing.T, host *component.Host, instance string, want component.State) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		view := supply.Health(host, instance)
+		if view.State == want {
+			return
+		}
+		if time.Now().After(end) {
+			t.Fatalf("%s is %s, %s; want %s", instance, view.State, view.Reason, want)
+		}
+	}
+}
+
+// Proof 7. The integration test repeats it with a server in a container.
+func TestBehavior(t *testing.T) {
+	address, _ := serve(t, "127.0.0.1:0", file(t))
+	for name, row := range map[string]component.Row{
+		"in this process": supply.InFile("Tested", file(t), ""),
+		"from a server":   supply.FromServer("Tested", address, "", every),
+	} {
+		t.Run(name, func(t *testing.T) {
+			host := start(t, row)
+			service := supply.Of(host, "Tested")
+			notestest.Behavior(t, service)
+			state(t, host, "Tested", component.Ready)
+
+			waiting := make(chan error, 1)
+			go func() {
+				list, _ := service.List(t.Context())
+				_, err := service.Changes(t.Context(), list.At, time.Minute)
+				waiting <- err
+			}()
+			time.Sleep(20 * time.Millisecond)
+			if err := host.Stop(t.Context(), "Tested"); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-waiting; err == nil {
+				t.Fatal("waiting for changes ended without an error")
+			}
+			if _, err := service.List(t.Context()); !errors.Is(err, notes.ErrStopped) {
+				t.Fatal(err)
+			}
+			if r := service.Write(t.Context(), notes.Request{Number: "1", Text: "late"}); r.Outcome != notes.Refused {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
+}
+
+// Proof 8 without the panel. The integration test repeats it with a server in a container.
+func TestLostAnswer(t *testing.T) {
+	path := file(t)
+	address, stop := serve(t, "127.0.0.1:0", path)
+	line := notestest.NewLine(t, address)
+	host := start(t, supply.InFile("Work", file(t), ""), supply.FromServer("Shared", line.URL, "", every))
+	state(t, host, "Shared", component.Ready)
+	notestest.LostAnswer(t, supply.Of(host, "Shared"), line, func() {
+		state(t, host, "Shared", component.Unreachable)
+		state(t, host, "Work", component.Ready)
+		stop()
+		serve(t, address[len("http://"):], path)
+	})
+	state(t, host, "Shared", component.Ready)
+}
+
+// Changes that happen while the line is cut arrive once it is back.
+func TestReconnectMissesNothing(t *testing.T) {
+	address, _ := serve(t, "127.0.0.1:0", file(t))
+	line := notestest.NewLine(t, address)
+	host := start(t, supply.FromServer("Direct", address, "", every), supply.FromServer("Shared", line.URL, "", every))
+	seen := make(chan notes.Following, 100)
+	go notes.Follow(t.Context(), supply.Of(host, "Shared"), every, func(now notes.Following) { seen <- now })
+	next := func(ok func(notes.Following) bool) notes.Following {
+		t.Helper()
+		for {
+			select {
+			case now := <-seen:
+				if ok(now) {
+					return now
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("nothing seen")
+			}
+		}
+	}
+	next(func(now notes.Following) bool { return now.Known && now.Err == nil })
+	line.Cut()
+	next(func(now notes.Following) bool { return now.Known && now.Err != nil })
+	direct := supply.Of(host, "Direct")
+	for _, text := range []string{"a", "b"} {
+		if r := direct.Write(t.Context(), notes.Request{Number: rand.Text(), Text: text}); r.Outcome != notes.Accepted {
+			t.Fatalf("%+v", r)
+		}
+	}
+	line.Restore()
+	now := next(func(now notes.Following) bool { return now.Err == nil })
+	if want := []notes.Note{{ID: "NOTE-1", Text: "a"}, {ID: "NOTE-2", Text: "b"}}; !slices.Equal(now.List.Notes, want) {
+		t.Fatalf("%+v", now)
+	}
+}
+
+func TestNumbersAndNotesSurviveARestart(t *testing.T) {
+	path := file(t)
+	host := start(t, supply.InFile("Work", path, ""))
+	request := notes.Request{Number: "1", Text: "kept"}
+	first := supply.Of(host, "Work").Write(t.Context(), request)
+	old := supply.Of(host, "Work")
+
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"request":{"number":"2"`) // cut off in the middle
+	_ = f.Close()
+	if err := host.Restart(t.Context(), "Work"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := old.List(t.Context()); !errors.Is(err, notes.ErrStopped) {
+		t.Fatalf("the old generation: %v", err)
+	}
+	work := supply.Of(host, "Work")
+	if again := work.Write(t.Context(), request); again != first || first.Outcome != notes.Accepted {
+		t.Fatalf("%+v, then %+v", first, again)
+	}
+	work.Write(t.Context(), notes.Request{Number: "2", Text: "next"})
+	if err := host.Restart(t.Context(), "Work"); err != nil {
+		t.Fatal(err)
+	}
+	list, err := supply.Of(host, "Work").List(t.Context())
+	if err != nil || !slices.Equal(list.Notes, []notes.Note{{ID: "NOTE-1", Text: "kept"}, {ID: "NOTE-2", Text: "next"}}) {
+		t.Fatalf("%+v, %v", list, err)
+	}
+}
+
+// A server that answers can be reached, whatever it says.
+func TestServerWithoutItsStore(t *testing.T) {
+	server := start(t, supply.InFile("Server", file(t), ""))
+	served := httptest.NewServer(supply.Handler(supply.Of(server, "Server")))
+	t.Cleanup(served.Close)
+	host := start(t, supply.FromServer("Shared", served.URL, "", every))
+	state(t, host, "Shared", component.Ready)
+	if err := server.Stop(t.Context(), "Server"); err != nil {
+		t.Fatal(err)
+	}
+	state(t, host, "Shared", component.Failed)
+	if _, err := supply.Of(host, "Shared").List(t.Context()); err == nil || errors.Is(err, notes.ErrUnreachable) {
+		t.Fatal(err)
+	}
+}
