@@ -3,7 +3,9 @@ package workbench_test
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	"github.com/internetisalie/workbench"
 
 	"github.com/bankai-tensei/gowaku"
+	"github.com/bankai-tensei/gowaku/core"
 	"github.com/bankai-tensei/gowaku/gowakutest"
 	"github.com/bankai-tensei/gowaku/icons"
 	"github.com/bankai-tensei/gowaku/input"
@@ -153,7 +156,7 @@ func TestAnswerAfterThePanelWasClosed(t *testing.T) {
 	tt.Settle()
 	tt.Tap("Write")
 	sees(t, tt, "waiting for an answer", true)
-	tt.Tap("Write") // still waiting, so this is no second request
+	tt.Tap("Write") // still waiting, so the button is disabled
 	tt.Tap("Close Files")
 	answer <- workbench.Result{Outcome: workbench.Accepted}
 	for range 20 { // long enough for the answer to come in
@@ -189,7 +192,7 @@ func TestUnknownIsRepeatedOnlyOnRequest(t *testing.T) {
 		tt.WaitUntil(func() bool { _, ok := tt.Find(label); return ok }, 0)
 	}
 	tt.Tap("Write")
-	shows("It is not known whether the change was saved.")
+	shows("It is not known whether this was done.")
 	sees(t, tt, "no answer", false)
 	tt.Tap("Details")
 	sees(t, tt, "no answer", true)
@@ -201,7 +204,7 @@ func TestUnknownIsRepeatedOnlyOnRequest(t *testing.T) {
 	r.panel.Open("B") // the request keeps its own target
 	tt.Settle()
 	tt.Tap("Ask again")
-	shows("It is not known whether the change was saved.")
+	shows("It is not known whether this was done.")
 	tt.Tap("Details")
 	sees(t, tt, "not let in", true)
 	tt.Tap("Ask again")
@@ -209,6 +212,198 @@ func TestUnknownIsRepeatedOnlyOnRequest(t *testing.T) {
 	if len(numbers) != 3 || numbers[0] != numbers[1] || numbers[1] != numbers[2] || r.target.Load() != "A" {
 		t.Fatalf("numbers %v, target %v", numbers, r.target.Load())
 	}
+}
+
+// editor is an extension with whatever body a test needs. Its requests wait for an answer.
+type editor struct {
+	panel   *workbench.Panel
+	mu      sync.Mutex
+	done    []string
+	answers chan workbench.Result
+}
+
+func newEditor(t *testing.T, body func(e *editor, record string) gowaku.Widget) (*editor, *gowakutest.Tester) {
+	t.Helper()
+	e := &editor{answers: make(chan workbench.Result)}
+	_, tt := open(t, workbench.Extension{Name: "Files", Start: func(l *workbench.Load) error {
+		e.panel = l.Panel(workbench.PanelOptions{ID: "main", Title: "Files", Icon: icons.File(),
+			Build: func(record string) gowaku.Widget { return body(e, record) }})
+		return nil
+	}})
+	e.panel.Open("")
+	tt.Settle()
+	return e, tt
+}
+
+// does returns what a request does: it notes what, and waits for the test to answer.
+func (e *editor) does(what string) func(context.Context, string) workbench.Result {
+	return func(context.Context, string) workbench.Result {
+		e.mu.Lock()
+		e.done = append(e.done, what)
+		e.mu.Unlock()
+		return <-e.answers
+	}
+}
+
+func (e *editor) did(t *testing.T, want ...string) {
+	t.Helper()
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if !slices.Equal(e.done, want) {
+		t.Fatalf("done: %q, want %q", e.done, want)
+	}
+}
+
+func count(tt *gowakutest.Tester, label string) int { return len(tt.FindAll(label)) }
+
+// One record saved twice: the second time waits for the first.
+func TestOneRequestAtATimeForATarget(t *testing.T) {
+	text := "v1"
+	var heard []workbench.Outcome
+	save := func(e *editor) workbench.Request {
+		return workbench.Request{Title: "Save A", Target: "A", Do: e.does(text), Then: func(r workbench.Result) { heard = append(heard, r.Outcome) }}
+	}
+	e, tt := newEditor(t, func(e *editor, _ string) gowaku.Widget {
+		return e.panel.Button("Save", control.ButtonNormal, save(e))
+	})
+	tt.Tap("Save")
+	text = "v2"
+	e.panel.Open("")
+	tt.Settle()
+	if n, _ := tt.Find("Save"); n.State&semantics.Disabled == 0 {
+		t.Fatal("the button can be pressed while the first request waits")
+	}
+	tt.Tap("Save")
+	if n := count(tt, "Save A"); n != 1 {
+		t.Fatalf("%d requests", n)
+	}
+	e.panel.Submit(save(e)) // around the button, it is refused where the user sees it
+	tt.Settle()
+	const refused = "refused: an earlier request for the same is still waiting for its answer"
+	sees(t, tt, refused, true)
+
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	answered := func() bool { _, ok := tt.Find("waiting for an answer"); return !ok }
+	tt.WaitUntil(answered, 0)
+	tt.Tap("Save")
+	sees(t, tt, refused, true) // until it is dismissed
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	tt.WaitUntil(answered, 0)
+	e.did(t, "v1", "v2")
+	if len(heard) != 2 {
+		t.Fatalf("heard %v", heard)
+	}
+	sees(t, tt, refused, true)
+	tt.Tap("Dismiss")
+	sees(t, tt, refused, false)
+}
+
+// Rows are told apart by their target, not by the title of the request.
+func TestRowsAreTargets(t *testing.T) {
+	rows := []string{"x", "y"}
+	e, tt := newEditor(t, func(e *editor, _ string) gowaku.Widget {
+		var buttons []gowaku.Widget
+		for _, row := range rows {
+			buttons = append(buttons, e.panel.Button("Delete", control.ButtonNormal, workbench.Request{Title: "Delete the row", Target: row, Do: e.does(row)}))
+		}
+		return basic.VStack(buttons...)
+	})
+	for _, n := range tt.FindAll("Delete") { // the same title, but two targets
+		tt.TapAt(n.Rect.Center())
+	}
+	tt.WaitUntil(func() bool { e.mu.Lock(); defer e.mu.Unlock(); slices.Sort(e.done); return len(e.done) == 2 }, time.Second)
+	e.did(t, "x", "y")
+	if n := count(tt, "waiting for an answer"); n != 2 {
+		t.Fatalf("%d requests wait", n)
+	}
+	for range 2 {
+		e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	}
+	answered(t, tt)
+
+	tt.Press("Delete")
+	rows = []string{"z", "y"}
+	e.panel.Open("")
+	tt.Pump()
+	tt.Release()
+	tt.Settle()
+	sees(t, tt, "Delete the row", false)
+	e.did(t, "x", "y")
+}
+
+func TestAskingAgainTwiceIsOnce(t *testing.T) {
+	e, tt := newEditor(t, func(e *editor, _ string) gowaku.Widget {
+		return e.panel.Button("Save", control.ButtonNormal, workbench.Request{Title: "Save A", Target: "A", Do: e.does("save")})
+	})
+	tt.Tap("Save")
+	e.answers <- workbench.Result{Outcome: workbench.Unknown}
+	tt.WaitUntil(func() bool { _, ok := tt.Find("Ask again"); return ok }, 0)
+
+	again, _ := tt.Find("Ask again")
+	for _, kind := range []core.PointerKind{core.PointerDown, core.PointerUp, core.PointerDown, core.PointerUp} { // with no frame between
+		tt.Tree().DispatchPointer(core.PointerEvent{Kind: kind, Pos: again.Rect.Center(), Button: input.ButtonPrimary})
+	}
+	tt.Settle()
+	e.answers <- workbench.Result{Outcome: workbench.Unknown}
+	tt.WaitUntil(func() bool { _, ok := tt.Find("Ask again"); return ok }, 0)
+	e.did(t, "save", "save")
+
+	tt.Tap("Save") // the unknown one stays, and waits its turn
+	sees(t, tt, "It is not known whether this was done.", true)
+	sees(t, tt, "Ask again", false)
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	tt.WaitUntil(func() bool { _, ok := tt.Find("Ask again"); return ok }, 0)
+	sees(t, tt, "It is not known whether this was done.", true)
+}
+
+// The view hears only of what it asked for itself, at the record it still shows.
+func TestThenIsForTheViewThatAsked(t *testing.T) {
+	var heard int
+	e, tt := newEditor(t, func(e *editor, record string) gowaku.Widget {
+		return e.panel.Button("Save", control.ButtonNormal, workbench.Request{
+			Title: "Save", Record: record, Do: e.does(record), Then: func(workbench.Result) { heard++ },
+		})
+	})
+	show := func(record string) { e.panel.Open(record); tt.Settle() }
+	show("A")
+	tt.Tap("Save")
+	show("B")
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	answered(t, tt)
+	if heard != 0 {
+		t.Fatal("B heard of A")
+	}
+
+	tt.Tap("Save")
+	tt.Tap("Close Files")
+	e.answers <- workbench.Result{Outcome: workbench.Unknown}
+	tt.Tap("Files")
+	tt.WaitUntil(func() bool { _, ok := tt.Find("Ask again"); return ok }, 0)
+	tt.Tap("Ask again")
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	answered(t, tt)
+	if heard != 0 {
+		t.Fatal("a new view heard of what the old one asked for")
+	}
+	tt.Tap("Save")
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	answered(t, tt)
+	if heard != 1 {
+		t.Fatalf("heard %d times", heard)
+	}
+}
+
+func TestPanicInARequestIsUnknown(t *testing.T) {
+	r := &records{do: func(context.Context, string) workbench.Result { panic("no ink") }}
+	_, tt := open(t, r.extension("Files", workbench.Left))
+	r.panel.Open("A")
+	tt.Settle()
+	tt.Tap("Write")
+	tt.WaitUntil(func() bool { _, ok := tt.Find("Ask again"); return ok }, 0)
+	sees(t, tt, "It is not known whether this was done.", true)
+	tt.Tap("Details")
+	sees(t, tt, "panic: no ink", true)
+	sees(t, tt, "Files shows A", true)
 }
 
 // Proof 6: while starting, while drawing, and in what the host calls later.
@@ -272,8 +467,10 @@ func TestUnloadTakesEverythingAway(t *testing.T) {
 	kept := new(records)
 	var ran int
 	var load *workbench.Load
+	ended := make(chan struct{}, 2)
 	ext := workbench.Extension{Name: "Gone", Start: func(l *workbench.Load) error {
 		load = l
+		l.Go(func(ctx context.Context) { <-ctx.Done(); ended <- struct{}{} })
 		p := l.Panel(workbench.PanelOptions{ID: "main", Title: "Gone", Icon: icons.File(), Build: func(string) gowaku.Widget { return basic.Text{Content: "body"} }})
 		l.Command(workbench.Command{Name: "Run it", Shortcut: interact.Shortcut{Key: input.KeyF1}, Run: func() { ran++; p.Open("") }})
 		workbench.Declare(l, "Loud", false)
@@ -284,6 +481,11 @@ func TestUnloadTakesEverythingAway(t *testing.T) {
 	sees(t, tt, "body", true)
 
 	w.Unload("Gone")
+	select {
+	case <-ended:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the background work goes on")
+	}
 	load.Update(func() { ran++ })
 	tt.Settle()
 	tt.Key(input.KeyF1, 0)

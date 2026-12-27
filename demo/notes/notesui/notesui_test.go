@@ -29,6 +29,7 @@ type memory struct {
 	requests []notes.Request
 	err      error         // instead of List and Changes
 	hold     chan struct{} // if set, Write answers once it is closed
+	unsure   bool          // Write stores the note, but does not say so
 }
 
 func (m *memory) List(context.Context) (notes.List, error) {
@@ -42,8 +43,11 @@ func (m *memory) Changes(ctx context.Context, after notes.Position, wait time.Du
 		m.mu.Lock()
 		changes, err := slices.Clone(m.changes[after:]), m.err
 		m.mu.Unlock()
-		if err != nil || len(changes) > 0 || ctx.Err() != nil || time.Now().After(end) {
-			return changes, err
+		if err != nil {
+			return nil, err
+		}
+		if len(changes) > 0 || ctx.Err() != nil || time.Now().After(end) {
+			return changes, nil
 		}
 	}
 }
@@ -61,6 +65,9 @@ func (m *memory) Write(_ context.Context, r notes.Request) notes.Result {
 	}
 	change := notes.Change{At: m.list.At + 1, Note: note}
 	m.changes, m.list = append(m.changes, change), m.list.Apply(change)
+	if m.unsure {
+		return notes.Result{Outcome: notes.Unknown, Reason: "no answer"}
+	}
 	return notes.Result{Outcome: notes.Accepted, Note: note}
 }
 
@@ -227,5 +234,85 @@ func TestLongTextsFit(t *testing.T) {
 	tt.WaitUntil(func() bool { return count(tt) == "1" }, 0)
 	for _, warning := range tt.Warnings() {
 		t.Error(warning)
+	}
+}
+
+func value(t *testing.T, tt *gowakutest.Tester, field string) string {
+	t.Helper()
+	n, ok := tt.FindRole(semantics.RoleTextField, field)
+	if !ok {
+		t.Fatalf("no field %q\n%s", field, tt.Dump())
+	}
+	return n.Value
+}
+
+// Once a text is saved, the field shows what the list has, also when somebody else changes it.
+func TestFieldFollowsAfterSave(t *testing.T) {
+	m := with("one")
+	w, tt := show(t, m)
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "NOTE-1 one")
+	tt.Tap("Text of NOTE-1")
+	tt.Type("!")
+	mine := value(t, tt, "Text of NOTE-1")
+	m.hold = make(chan struct{})
+	tt.Tap("Save")
+	close(m.hold)
+	wait(tt, "NOTE-1 "+mine)
+	tt.WaitUntil(func() bool { _, ok := tt.Find("waiting for an answer"); return !ok }, 0)
+	if v := value(t, tt, "Text of NOTE-1"); v != mine {
+		t.Fatalf("the field shows %q", v)
+	}
+	m.Write(t.Context(), notes.Request{ID: "NOTE-1", Text: "theirs"})
+	wait(tt, "NOTE-1 theirs")
+	if v := value(t, tt, "Text of NOTE-1"); v != "theirs" {
+		t.Fatalf("the field still shows %q", v)
+	}
+	tt.Tap("Text of NOTE-1")
+	tt.Type("?")
+	typed := value(t, tt, "Text of NOTE-1")
+	m.Write(t.Context(), notes.Request{ID: "NOTE-1", Text: "again"})
+	wait(tt, "NOTE-1 again")
+	if v := value(t, tt, "Text of NOTE-1"); v != typed || !strings.Contains(v, "?") {
+		t.Fatalf("what was being typed became %q", v)
+	}
+}
+
+// Until the list has the saved text, the field must not fall back to the old one.
+func TestFieldKeepsTheSavedTextUntilTheListHasIt(t *testing.T) {
+	m := with("one")
+	w, tt := show(t, m)
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "NOTE-1 one")
+	tt.Tap("Text of NOTE-1")
+	tt.Type("!")
+	mine := value(t, tt, "Text of NOTE-1")
+	m.fail(notes.ErrUnreachable) // the list stays as it is
+	wait(tt, "This list may be old.")
+	tt.Tap("Save")
+	tt.WaitUntil(func() bool { _, ok := tt.Find("waiting for an answer"); return !ok }, 0)
+	wait(tt, "NOTE-1 one")
+	if v := value(t, tt, "Text of NOTE-1"); v != mine {
+		t.Fatalf("the field went back to %q", v)
+	}
+}
+
+// An unknown outcome leaves nothing that would store the note a second time.
+func TestUnknownAddClearsTheDraft(t *testing.T) {
+	m := with()
+	m.unsure = true
+	w, tt := show(t, m)
+	open(t, w, tt, "")
+	tt.Tap("New note")
+	tt.Type("maybe")
+	tt.Tap("Add note")
+	wait(tt, "Ask again")
+	wait(tt, "Add “maybe”")
+	if v := value(t, tt, "New note"); v != "" {
+		t.Fatalf("the field still has %q", v)
+	}
+	tt.Tap("Add note")
+	if r := m.written(); len(r) != 1 {
+		t.Fatalf("%+v", r)
 	}
 }

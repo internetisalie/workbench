@@ -57,10 +57,10 @@ type PanelOptions struct {
 
 // Panel is a button on a rail and what it opens. Each side shows one panel at a time.
 type Panel struct {
-	PanelOptions
-	load   *Load
-	count  int
-	record string
+	options PanelOptions
+	load    *Load
+	count   int
+	record  string
 	// opening is the number of the latest opening. What was asked for in an earlier one
 	// no longer changes the view.
 	opening int
@@ -75,10 +75,10 @@ type Command struct {
 
 // Panel registers a panel.
 func (l *Load) Panel(options PanelOptions) *Panel {
-	if slices.ContainsFunc(l.panels, func(p *Panel) bool { return p.ID == options.ID }) {
+	if slices.ContainsFunc(l.panels, func(p *Panel) bool { return p.options.ID == options.ID }) {
 		l.invalid = fmt.Errorf("two panels are called %q", options.ID)
 	}
-	p := &Panel{PanelOptions: options, load: l}
+	p := &Panel{options: options, load: l}
 	l.panels = append(l.panels, p)
 	return p
 }
@@ -133,12 +133,12 @@ func (p *Panel) Open(record string) {
 	}
 	p.record = record
 	if !p.shown() {
-		if previous := w.open[p.Side]; previous != nil {
+		if previous := w.open[p.options.Side]; previous != nil {
 			previous.Close()
 		}
 		w.opening++
 		p.opening = w.opening
-		w.open[p.Side] = p
+		w.open[p.options.Side] = p
 	}
 	w.changed()
 }
@@ -147,7 +147,7 @@ func (p *Panel) Open(record string) {
 func (p *Panel) Close() {
 	if p.shown() {
 		p.forget()
-		p.load.workbench.open[p.Side] = nil
+		p.load.workbench.open[p.options.Side] = nil
 		p.load.workbench.changed()
 	}
 }
@@ -160,6 +160,6 @@ func (p *Panel) toggle() {
 	}
 }
 
-func (p *Panel) shown() bool { return p.load.workbench.open[p.Side] == p }
+func (p *Panel) shown() bool { return p.load.workbench.open[p.options.Side] == p }
 
-func (p *Panel) key() string { return p.load.name + "/" + p.ID }
+func (p *Panel) key() string { return p.load.name + "/" + p.options.ID }

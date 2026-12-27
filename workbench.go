@@ -91,7 +91,7 @@ func (w *Workbench) Close() {
 func (w *Workbench) Open(extension, panel, record string) error {
 	if l := w.find(extension); l != nil {
 		for _, p := range l.panels {
-			if p.ID == panel {
+			if p.options.ID == panel {
 				p.Open(record)
 				return nil
 			}
@@ -166,11 +166,11 @@ func (l *Load) fail(err error) {
 	l.end()
 	l.commands, l.settings = nil, nil
 	if len(l.panels) == 0 {
-		l.panels = []*Panel{{PanelOptions: PanelOptions{ID: "failed", Title: l.name}, load: l}}
+		l.panels = []*Panel{{options: PanelOptions{ID: "failed", Title: l.name}, load: l}}
 	}
 	for _, p := range l.panels {
-		p.Icon, p.count = icons.Warning(), 0
-		p.Build = func(string) gowaku.Widget { return failure{name: l.name, reason: err.Error()} }
+		p.options.Icon, p.count = icons.Warning(), 0
+		p.options.Build = func(string) gowaku.Widget { return failure{name: l.name, reason: err.Error()} }
 	}
 	l.workbench.changed()
 }
