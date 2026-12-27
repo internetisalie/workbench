@@ -82,9 +82,15 @@ func TestLinkKeepsItsTarget(t *testing.T) {
 	w, tt := open(t, a.extension("A", workbench.Left), b.extension("B", workbench.Left), p.extension(), linking("Links", `R\d`, "A", "B"))
 	tt.Tap("Page")
 	for name, change := range map[string]func(){
-		"another owner":   func() { p.owner = "B" },
-		"another text":    func() { p.text = "now R2" },
-		"links unloaded":  func() { w.Unload("Links") },
+		"another owner":  func() { p.owner = "B" },
+		"another text":   func() { p.text = "now R2" },
+		"links unloaded": func() { w.Unload("Links") },
+		"links replaced": func() {
+			w.Unload("Links")
+			if err := w.Load(linking("Links", `R\d`, "A", "B")); err != nil {
+				t.Fatal(err)
+			}
+		},
 		"target unloaded": func() { w.Unload("A") },
 		"target replaced": func() {
 			w.Unload("A")
@@ -138,11 +144,32 @@ func TestLinkToWhatIsGoneOpensNothing(t *testing.T) {
 	}
 }
 
+func TestNoLinkToWhatHasFailed(t *testing.T) {
+	a, p := new(records), new(page)
+	var target *workbench.Load
+	ext := a.extension("A", workbench.Left)
+	start := ext.Start
+	ext.Start = func(l *workbench.Load) error { target = l; return start(l) }
+	_, tt := open(t, ext, p.extension(), linking("Links", `R\d`, "A"))
+	tt.Tap("Page")
+	p.show(tt, "", "see R1")
+	link(t, tt, "R1")
+	target.Update(func() { panic("no luck") })
+	tt.Settle()
+	if got := links(tt); len(got) != 0 {
+		t.Fatalf("links %q", got)
+	}
+}
+
 func TestLinkWithSeveralPlacesAsks(t *testing.T) {
 	a, b, p := new(records), new(records), new(page)
 	w, tt := open(t, a.extension("A", workbench.Left), b.extension("B", workbench.Left), p.extension(), linking("Links", `R\d`, "A", "B"))
 	tt.Tap("Page")
 	p.show(tt, "", "see R1")
+	tapLink(t, tt, "R1")
+	sees(t, tt, "R1 is in:", true)
+	tapLink(t, tt, "R1") // puts the question away
+	sees(t, tt, "R1 is in:", false)
 	tapLink(t, tt, "R1")
 	sees(t, tt, "Close A", false)
 	sees(t, tt, "Close B", false)
@@ -184,6 +211,18 @@ func TestLinksAreFoundInProseOnly(t *testing.T) {
 		"[R1] (R2) \"R3\"":                                                                {"R1", "R2", "R3"},
 		"R1 part 2 and R3":                                                                {"R1 part 2", "R3"}, // the first, then the longest
 		"nothing":                                                                         nil,
+		"R1! R2& R3&#50; \\R4 !R5 ]R6":                                                    {"R1"},
+		"R1\\ R2":                                                                         {"R1", "R2"},
+		"*R1* __R2__ ~R3~ ***R4*** _*R5*_":                                                {"R1", "R2", "R3"},
+		"a*R1* a_R2 a~~R3~~":                                                              nil,
+		"*R1*. *R2*, *R3*; *R4*: *R5*? *R6*! *R7*b":                                       {"R1", "R2", "R3", "R4", "R5"},
+		"www.x.test/R1 a@R2 a://R3 R4,www. a/R5":                                          {"www.x.test/R1", "R5"},
+		"a <b>R1</b>\n\nR2\n\n<div>\nR3\n</div>":                                          {"R2"},
+		"| a |\n|---|\n| <b>x</b> |\n| R1 |\n\nR2":                                        nil,
+		"| ` | `R1` |\n|---|---|\n| R2 | b |":                                             {"R2"},
+		"***R1":                                                                           nil,
+		"R1*** R2":                                                                        {"R2"},
+		"~~R1~~ ``R2`` R3\n\n~~~\nR4\n~~~\n":                                              {"R1", "R3"},
 	} {
 		p.show(tt, "", source)
 		if got := links(tt); !slices.Equal(got, want) {
@@ -195,10 +234,17 @@ func TestLinksAreFoundInProseOnly(t *testing.T) {
 // What a pattern finds has to be plain, too.
 func TestMatchesWithMarksAreNoLinks(t *testing.T) {
 	a, p := new(records), new(page)
-	_, tt := open(t, a.extension("A", workbench.Left), p.extension(), linking("Links", `<[^>]*>|x[^x]*x|`, "A"))
+	_, tt := open(t, a.extension("A", workbench.Left), p.extension(), linking("Links", `x[^x]*x|_a_|`, "A"), workbench.Extension{Name: "Empty", Start: func(l *workbench.Load) error {
+		l.Link(workbench.Link{Pattern: regexp.MustCompile(``), Targets: func(match, _ string) []workbench.Target {
+			t.Errorf("asked for %q", match)
+			return nil
+		}})
+		return nil
+	}})
 	tt.Tap("Page")
 	for source, want := range map[string][]string{
-		"xax x-_-x xa bx":               {"xax", "x-_-x", "xa bx"},
+		"xax x-_-x xa bx ":              {"xax", "x-_-x", "xa bx"},
+		"b_a_ c":                        nil,
 		"x[x x]x x~x x!x x|x x>x x\\-x": nil,
 	} {
 		p.show(tt, "", source)
@@ -262,7 +308,7 @@ func texts(tt *gowakutest.Tester) string {
 }
 
 // Links do not change what a text says, here for texts put together at random. The parsers of
-// the toolkit and of this package still disagree about roughly one such text in 14,000.
+// the toolkit and of this package still disagree about about one such text in 9,000.
 func TestLinksLeaveTheTextAsItIs(t *testing.T) {
 	a, p := new(records), new(page)
 	w := workbench.New(t.Context(), basic.SizedBox{})

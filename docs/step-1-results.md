@@ -1,8 +1,8 @@
 # Step 1: results
 
-**Yes, for the demo.** The workbench knows nothing about notes. Three panels in Go and one extension in Lua bring everything the demo does, through four extension points. None of the conditions for stopping was met. The size is close to one: the workbench has 1,525 lines and the component host 1,448, together **2,973 of about 3,000**.
+**Yes, for the demo.** The workbench knows nothing about notes. Three panels in Go and one extension in Lua bring everything the demo does, through four extension points. None of the conditions for stopping was met. The size is past the first estimate: the workbench has 1,647 lines and the component host 1,448, together **3,095**. Up to about 3,200 was agreed for the corrections from the review.
 
-This has not been reviewed yet, and nobody has seen the demo in a real window: the session that built it has no GPU.
+The first review found four things to correct, and the demo was tried in a real window on a Mac. The corrections are in this version. Nobody has looked at them in a real window yet.
 
 ![The demo: Work on the left with a note open, Mentions on the right, asking which NOTE-1 is meant](step-1.png)
 
@@ -21,16 +21,18 @@ This has not been reviewed yet, and nobody has seen the demo in a real window: t
 
 ## What does not hold, or only in part
 
-- **A Go extension can still end the program** with a panic in its own `OnPress`. A Lua extension cannot, because the workbench makes every call into it.
+- **A Go extension can still end the program** with a panic in its own `OnPress`. A Lua extension cannot: the workbench makes every call into it, and limits its computing, its memory and how much of its result is drawn.
 - **The label of a link shows only in the choices.** In the text a reference stays as it was written. The toolkit copies what it shows, so a shortened label would be copied too.
 - **A Lua panel shows text and links, nothing else.** It has no buttons or fields, and Lua cannot ask for an effect. No proof needs that, but the first product probably will.
-- **Links are left out where the Markdown is unclear**, for example in a paragraph with HTML or in `a**NOTE-1**b`. In about one of 14,000 texts of random marks, a link still showed as its source.
+- **Links are left out where the Markdown is unclear**, for example in a paragraph with HTML or in `a**NOTE-1**b`. In about one of 9,000 texts of random marks, a link still showed as its source.
 - **Links are worked out each time the window is drawn.** That is fine for a few texts. A long conversation needs a cache.
+- **Only the first 64 KiB of a text are searched for links**, up to the end of a paragraph.
+- **A panel scrolls as a whole.** A part that is to scroll by itself, such as a long list, needs a height of its own. Something that fills the panel, such as a conversation, has no way to ask for that yet.
 - Links that authors write themselves do nothing when pressed.
 
 ## The extension points, for an author
 
-An extension has a name and a `Start` function that registers everything. A service that is replaced means unloading its extension and loading it again, so an extension never sees two generations.
+An extension has a name and a `Start` function that registers everything. It can also name the side where its error shows if it fails before it has a panel. A service that is replaced means unloading its extension and loading it again, so an extension never sees two generations.
 
 | | Go | Lua |
 |---|---|---|
@@ -52,11 +54,12 @@ An extension has a name and a `Start` function that registers everything. A serv
 2. A copy takes the text as shown. A piece of text cannot carry another one for the clipboard.
 3. Links and buttons act on what they mean at release. Giving them a key made of their target works around it.
 4. The error boundary does not cover callbacks.
+5. On a Mac, shortcuts work with Cmd but are shown with Ctrl, also in the command palette, and the menu bar has no Edit menu.
 
-In the Lua runtime, the standard libraries can be loaded together only along with `require`. The workbench loads them one by one instead.
+In the Lua runtime, the standard libraries can be loaded together only along with `require`. The workbench loads them one by one instead. A runtime that is no longer used is never freed by itself, so the workbench removes its finalizer.
 
 ## Before step 2
 
 - Decide what a Lua panel can show and ask for.
-- Decide whether 3,000 lines stay the limit: 27 are left.
-- Look at the demo in a real window.
+- Decide what the limit for the size is from here on.
+- Decide how a panel can fill its height, for the conversation view.

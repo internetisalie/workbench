@@ -30,6 +30,23 @@ func shows(tt *gowakutest.Tester, part string) bool {
 
 const start = `local panel = workbench.panel{id = "main", title = "Script", icon = "M0 0L9 0L9 9Z", build = function(record) `
 
+// The script says on which side its panel is, and the product where a broken one shows.
+func TestSides(t *testing.T) {
+	for source, right := range map[string]bool{
+		`workbench.panel{id = "main", title = "Script", icon = "", side = "right", build = print}`: true,
+		`workbench.panel{id = "main", title = "Script", icon = "", build = print}`:                 false,
+		`(`: true,
+	} {
+		w, tt := open(t)
+		_ = w.Load(luaext.New(luaext.Options{Name: "Script", Source: source, Side: workbench.Right}))
+		tt.Settle()
+		n, ok := tt.FindRole(semantics.RoleButton, "Script")
+		if !ok || (n.Rect.X > 500) != right {
+			t.Errorf("%s: wrong side\n%s", source, tt.Dump())
+		}
+	}
+}
+
 func TestEveryExtensionPoint(t *testing.T) {
 	w, tt := open(t)
 	news := make(chan struct{})
