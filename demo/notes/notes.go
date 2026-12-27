@@ -64,8 +64,12 @@ type Request struct {
 	Text   string `json:"text"`
 }
 
-// MaxText is the longest text of a note, in bytes.
-const MaxText = 64 << 10
+const (
+	// MaxText is the longest text of a note, in bytes.
+	MaxText = 64 << 10
+
+	maxName = 128 // for a number or an ID
+)
 
 // Check says what is wrong with a request by itself. Every supplier refuses with it.
 func (r Request) Check() error {
@@ -74,6 +78,8 @@ func (r Request) Check() error {
 		return errors.New("a request needs a number and a text")
 	case len(r.Text) > MaxText:
 		return fmt.Errorf("the text is longer than %d bytes", MaxText)
+	case len(r.Number) > maxName || len(r.ID) > maxName:
+		return fmt.Errorf("the number or the ID is longer than %d bytes", maxName)
 	case !utf8.ValidString(r.Number + r.ID + r.Text):
 		return errors.New("the request is not valid UTF-8")
 	}

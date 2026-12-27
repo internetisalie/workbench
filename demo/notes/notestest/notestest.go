@@ -78,6 +78,7 @@ func Behavior(t *testing.T, service notes.Notes) {
 		write(t, notes.Request{Number: rand.Text(), ID: "NOTE-0", Text: "no such note"}, notes.Refused)
 		write(t, notes.Request{Number: rand.Text(), Text: strings.Repeat("x", 2<<20)}, notes.Refused)
 		write(t, notes.Request{Number: rand.Text(), Text: "\xff"}, notes.Refused)
+		write(t, notes.Request{Number: strings.Repeat("1", 2<<20), Text: "long number"}, notes.Refused)
 		if now := list(t).At; now != at {
 			t.Fatalf("position %d, then %d", at, now)
 		}
