@@ -33,8 +33,8 @@ extension ── uses ──► Notes interface ──┬── embedded: compon
 Both are components with a private container and registry. The extension is the same code in both cases and never learns an address. What differs is visible in the interface, not hidden by it:
 
 - **State.** Every service has a health state, such as starting, ready, unreachable or stopped. A panel shows it. Unreachable is never shown as an empty list.
-- **Outcome.** An effect is accepted, refused or unknown. Unknown happens when the answer of a remote service is lost. It carries its own operation number, and asking again uses that same number with the same provider.
-- **Changes.** The interface hands out a list with its position and then every change after it, so that an embedded and a remote service are followed in the same way and a reconnect misses nothing.
+- **Outcome.** An effect is accepted, refused or unknown. Unknown happens when the answer of a remote service is lost. It carries its own operation number, and asking again uses that same number, the same content and the same provider. The same number with other content is refused.
+- **Changes.** The interface hands out a list with its position and then every change after it, so that an embedded and a remote service are followed in the same way and a reconnect misses nothing. If the position is too old, the service says so and the client starts from a new list.
 - **Lifetime.** The product starts and stops an embedded service. For a remote one it owns only the client; quitting never stops the server.
 - **No silent switch.** If the chosen provider is away, the feature says so. The workbench never falls back to the other kind, and changing the choice never moves an effect that is under way.
 
@@ -62,6 +62,7 @@ demo
 - Each node reports only about itself: starting, ready, degraded, unreachable, failed, stopped, with a reason and the time it was checked. A report that is too old counts as unknown, not as ready.
 - A link to a part or to a used service is required or optional. A required one that fails takes its user with it, an optional one makes it degraded. The reason names the node where it started.
 - The state of a component is worked out from what each node it can reach reports **about itself**, never from another component's worked-out state. Otherwise two components that use each other would keep each other degraded after the cause is gone.
+- If a failed node can be reached over a required path and over an optional one, the required one decides.
 - A loop needs at least one optional link. A loop of required links can never start; the plan refuses it.
 - A shared service is one node with several links to it.
 - A component reports only for itself and its parts. The application reads the whole graph.
@@ -78,11 +79,17 @@ Four, and no more:
 3. **Link**: a matcher, a label and an opener for references in text, such as `NOTE-12`.
 4. **Settings**: declared values with types and defaults, shown by the workbench.
 
+More about links, since they cross from one extension into another:
+
+- A link is recognised in prose in any view, also in text that another extension shows. Matching is local, on text of bounded length. Code and links the author wrote themselves are left out, overlapping matches are settled the same way every time, and Copy gives the original text.
+- A matcher gets the context of the text read-only, for example to shorten a label. What it returns is a fixed target: the full ID, the service instance and its generation.
+- Links are worked out again when an extension is loaded or unloaded and when a service is bound, replaced or becomes unavailable. A press that began on an old link never opens its replacement.
+
 ## Rules
 
-- **An extension asks, the host acts.** Anything with an effect outside the window is a request with a fixed target. The host checks that the target is still the one shown, does it once and reports accepted, refused or unknown. An unknown result is never retried by itself.
+- **An extension asks, the host acts.** Anything with an effect outside the window is a request with a fixed target. The host checks that the target is still the one shown, does it once and reports accepted, refused or unknown. An unknown result is never retried by itself. Going somewhere is such a request too: the host opens the owning panel at exactly that record, also when the panel was closed, and changes nothing about the record by doing so.
 - **No lookup across instances.** A missing service is an error in that component, also when another one has a service of the same name.
-- **A late result never changes the view.** A result carries the load and the panel it was asked for. If either is gone, it is dropped.
+- **A late result never changes the view.** A result carries the load and the panel it was asked for. If either is gone, the update of the view is dropped. The outcome of an effect is not: it is kept outside the panel and is there when the panel is opened again.
 - **A failing extension is contained.** Its panel says what failed; the rest works on.
 - **No product words** in the workbench or the component host.
 - **One way to resolve.** Which provider stands behind a service is decided in one table in the product. The component host extends what Glimmer has (container, start and stop) and does not bring a second way to look things up; where it needs one, that is written down as a gap in Glimmer.
@@ -98,10 +105,10 @@ Four, and no more:
 
 Each of these is an automated test, and each must fail when the rule it checks is taken out:
 
-1. Remove "Work"'s store: "Work" reports the missing service, "Home" works on.
+1. Let "Work"'s store fail to open: "Work" reports the failed store, "Home" works on. (A store that was never wired in is proof 13.)
 2. Stop "Work" during a call: new calls are refused, the running one ends, the store is closed once.
 3. Replace the note under a button that is pressed but not released: nothing is written to the new note.
-4. Close a panel before its answer arrives: the panel stays closed.
+4. Close a panel before its answer arrives: the panel stays closed, and the outcome is shown when it is opened again.
 5. Unload the Lua extension: its button, command and link are gone; the Go extension is untouched.
 6. An extension that fails while starting or drawing leaves the window usable.
 7. The same set of behaviour tests runs against an embedded and a remote `notes`, unchanged.
@@ -109,7 +116,8 @@ Each of these is an automated test, and each must fail when the rule it checks i
 9. A check of the imports: the component host imports no window code, and the workbench imports no extension.
 10. "Work" and "Home" count the same thing under the same name: the numbers stay apart, a restarted "Work" begins at zero, and a blocked collector delays neither.
 11. Health: a failing optional part makes only its branch degraded, a failing required part takes its component down, "Home" is not touched, and the root names the part where it started. A report that is not renewed becomes unknown. Two components that use each other, one link optional, both return to ready when the cause is gone; with both links required the plan is refused.
-12. A command-line program without a window prints the plan and the health of every component and runs the same embedded and remote `notes` from the same table. A missing binding stops it before anything has started.
+12. `NOTE-12` exists in "Work" and in "Home" and is recognised in a text inside another extension's panel. Switch from one to the other between press and release: nothing opens. A fresh press opens the right note in its own panel, which was closed.
+13. A command-line program without a window prints the plan and the health of every component and runs the same embedded and remote `notes` from the same table. A missing binding stops it before anything has started.
 
 Proofs 7 and 8 are integration tests: the test uses the `containers` library to start the server, stop it, restart it on the same address and clean up afterwards. All others are ordinary tests and need no Docker.
 
@@ -118,9 +126,9 @@ One picture of the demo window, from an automated run.
 ## Order
 
 1. **First, two checks of the place itself.** Can the interface toolkit draw and be tested here without a screen? Can a test start a container here? If one of them fails, say so and go on with what does not need it; without Docker, proofs 7 and 8 run against the server as an ordinary process and are repeated with containers at the review.
-2. Component host with the embedded and the remote service, proofs 1, 2, 7, 8 (without the panel) and 10 to 12.
+2. Component host with the embedded and the remote service, proofs 1, 2, 7, 8 (without the panel), 10, 11 and 13.
 3. Workbench with the Go extension, proofs 3, 4 and 6, and the panel of proof 8.
-4. Lua extension, proof 5; then proof 9 and the picture.
+4. Lua extension, proofs 5 and 12; then proof 9 and the picture.
 
 One pull request for each of 2, 3 and 4: 2 in Glimmer, as a draft, 3 and 4 in the workbench. Nothing is merged by the session.
 
