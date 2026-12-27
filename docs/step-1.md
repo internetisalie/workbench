@@ -121,11 +121,11 @@ Each of these is an automated test, and each must fail when the rule it checks i
 
 Proofs 7 and 8 are integration tests: the test uses the `containers` library to start the server, stop it, restart it on the same address and clean up afterwards. All others are ordinary tests and need no Docker.
 
-One picture of the demo window, from an automated run.
+Everything about the window is tested with the toolkit's own test package, `gowakutest`: it runs the widget tree without a window or a GPU, presses, types, and finds controls by role and label. One picture of the demo window, from its `SaveScreenshot`.
 
 ## Order
 
-1. **First, two checks of the place itself.** Can the interface toolkit draw and be tested here without a screen? Can a test start a container here? If one of them fails, say so and go on with what does not need it; without Docker, proofs 7 and 8 run against the server as an ordinary process and are repeated with containers at the review.
+1. **First, one check of the place itself:** can a test start a container here? If not, say so and go on; proofs 7 and 8 then run against the server as an ordinary process and are repeated with containers at the review.
 2. Component host with the embedded and the remote service, proofs 1, 2, 7, 8 (without the panel), 10, 11 and 13.
 3. Workbench with the Go extension, proofs 3, 4 and 6, and the panel of proof 8.
 4. Lua extension, proofs 5 and 12; then proof 9 and the picture.
@@ -147,7 +147,6 @@ Trusting a project before running its code, tracing across services, export of t
 
 ## When to stop and report
 
-- Both checks of the place fail.
 - An extension point needs a fifth kind.
 - The extension has to know whether its service is embedded or remote.
 - The workbench would have to know what an extension is about.
