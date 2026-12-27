@@ -44,7 +44,7 @@ An extension has a name and a `Start` function that registers everything. A serv
 - **A target** is an extension, a panel and a record. The workbench ties it to the loading of that extension, which stands for the instance and its generation.
 - **Slow work** goes into `l.Go`, and its results come back with `l.Update`. In Lua, the product supplies modules that answer at once, and `workbench.changed` hears when they have news.
 
-`demo/notes/noteslua/links.lua` is a complete example in 60 lines. Each call into Lua has a limit on computing and memory, and Lua has no files or network.
+`demo/notes/noteslua/links.lua` is a complete example in about 50 lines. Each call into Lua has a limit on computing and memory, and Lua has no files or network.
 
 ## What is missing in the toolkit
 
