@@ -12,7 +12,7 @@
 //
 // A script has no files, network or processes. What else it may ask for, the product gives
 // it as modules. A script that fails, or that computes for too long, fails like any other
-// extension: the workbench calls all of it, so nothing in it can end the program.
+// extension: the workbench calls all of it, and draws only so much of what it returns.
 package luaext
 
 import (
@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"runtime"
+	"strings"
 
 	"github.com/internetisalie/workbench"
 
@@ -41,6 +43,8 @@ import (
 // Options describe an extension in Lua.
 type Options struct {
 	Name, Source string
+	// Side is where the error is shown if the script fails before it has a panel.
+	Side workbench.Side
 	// Modules are global tables of functions beside the workbench. They run on the
 	// window's goroutine, also while it is drawn, so they must be quick and have no effect.
 	Modules map[string]Module
@@ -57,12 +61,20 @@ type Row map[string]string
 // Every call into the script may use this much.
 var limits = lua.RuntimeResources{Cpu: 5_000_000, Memory: 64 << 20}
 
+// What a script hands over is drawn, and drawing has no limit of its own.
+const (
+	maxRows  = 1000
+	maxText  = 256 << 10 // bytes, in all rows together
+	maxError = 1 << 10
+)
+
 const safe = lua.ComplyCpuSafe | lua.ComplyMemSafe | lua.ComplyTimeSafe | lua.ComplyIoSafe
 
 // New returns the extension. Each loading of it runs the script afresh.
 func New(options Options) workbench.Extension {
-	return workbench.Extension{Name: options.Name, Start: func(l *workbench.Load) error {
+	return workbench.Extension{Name: options.Name, Side: options.Side, Start: func(l *workbench.Load) error {
 		s := &script{load: l, lua: lua.New(os.Stderr)}
+		runtime.SetFinalizer(s.lua, nil) // which would keep all of it in memory for good
 		base.Load(s.lua)
 		for _, library := range []packagelib.Loader{stringlib.LibLoader, tablelib.LibLoader, mathlib.LibLoader, utf8lib.LibLoader} {
 			table, _ := library.Load(s.lua)
@@ -95,7 +107,11 @@ type script struct {
 func (s *script) limited(fn func(*lua.Thread) error) error {
 	t := s.lua.MainThread()
 	_, err := t.CallContext(lua.RuntimeContextDef{HardLimits: limits, RequiredFlags: safe}, func() error { return fn(t) })
-	return err
+	if err != nil {
+		message := err.Error()
+		return errors.New(strings.ToValidUTF8(message[:min(len(message), maxError)], "?"))
+	}
+	return nil
 }
 
 // call runs a function of the script. It panics if that fails; the workbench, which is
@@ -208,19 +224,14 @@ func (s *script) panel(c *lua.GoCont) (lua.Value, error) {
 
 // view shows what a panel's build function returned: a list of texts with their owners.
 func (s *script) view(result lua.Value) gowaku.Widget {
-	list, ok := result.TryTable()
-	if !ok {
+	if _, ok := result.TryTable(); !ok {
 		panic(errors.New("build must return a list of texts"))
 	}
 	var texts []gowaku.Widget
-	for i := int64(1); i <= list.Len(); i++ {
-		f := fields{table: tableOf(list.Get(lua.IntValue(i)))}
+	eachRow(result, func(f *fields) {
 		texts = append(texts, s.load.Prose(f.optional("owner"), f.text("text")))
-		if f.err != nil {
-			panic(f.err)
-		}
-	}
-	return basic.Scroll{Child: basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Spacing: theme.Space12, Children: texts}}
+	})
+	return basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Spacing: theme.Space12, Children: texts}
 }
 
 func (s *script) command(c *lua.GoCont) (lua.Value, error) {
@@ -244,17 +255,12 @@ func (s *script) link(c *lua.GoCont) (lua.Value, error) {
 		return lua.NilValue, err
 	}
 	s.load.Link(workbench.Link{Pattern: pattern, Targets: func(match, owner string) []workbench.Target {
-		list := tableOf(s.call(targets, match, owner))
 		var found []workbench.Target
-		for i := int64(1); i <= list.Len(); i++ {
-			f := fields{table: tableOf(list.Get(lua.IntValue(i)))}
+		eachRow(s.call(targets, match, owner), func(f *fields) {
 			found = append(found, workbench.Target{
 				Extension: f.text("extension"), Panel: f.text("panel"), Record: f.text("record"), Label: f.optional("label"),
 			})
-			if f.err != nil {
-				panic(f.err)
-			}
-		}
+		})
 		return found
 	}})
 	return lua.NilValue, nil
@@ -284,9 +290,29 @@ func (s *script) setting(c *lua.GoCont) (lua.Value, error) {
 	return handle.Get(lua.StringValue("value")), nil
 }
 
+// eachRow calls fn with the rows of a list. It panics if one is wrong or there is too much.
+func eachRow(result lua.Value, fn func(*fields)) {
+	list := tableOf(result)
+	if n := list.Len(); n > maxRows {
+		panic(fmt.Errorf("%d rows are too many, the limit is %d", n, maxRows))
+	}
+	size := 0
+	for i := int64(1); i <= list.Len(); i++ {
+		f := &fields{table: tableOf(list.Get(lua.IntValue(i)))}
+		fn(f)
+		if size += f.size; f.err == nil && size > maxText {
+			f.err = fmt.Errorf("the rows have more than %d bytes of text", maxText)
+		}
+		if f.err != nil {
+			panic(f.err)
+		}
+	}
+}
+
 // fields reads the fields of a table and keeps the first error.
 type fields struct {
 	table *lua.Table
+	size  int // of the texts read
 	err   error
 }
 
@@ -305,6 +331,7 @@ func (f *fields) get(name, kind string, ok func(lua.Value) bool) lua.Value {
 
 func (f *fields) text(name string) string {
 	value, _ := f.get(name, "string", func(v lua.Value) bool { _, ok := v.TryString(); return ok }).TryString()
+	f.size += len(value)
 	return value
 }
 
@@ -314,6 +341,7 @@ func (f *fields) function(name string) lua.Value {
 
 func (f *fields) optional(name string) string {
 	value, _ := f.table.Get(lua.StringValue(name)).TryString()
+	f.size += len(value)
 	return value
 }
 

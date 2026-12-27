@@ -24,6 +24,10 @@ const (
 	panelWidth = 340
 )
 
+// MinSize is the smallest window, for gowaku.App.MinSize: both rails, a panel on each side
+// and something of what is between them.
+var MinSize = geom.Size{W: 2*(railWidth+panelWidth) + 200, H: 480}
+
 // Window returns the content of the window, for gowaku.App.Home. Use it once at a time.
 func (w *Workbench) Window() gowaku.Widget { return window{workbench: w} }
 
@@ -80,7 +84,7 @@ func (r rail) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	var buttons []gowaku.Widget
 	for _, l := range r.workbench.loads {
 		for _, p := range l.panels {
-			if p.Side == r.side {
+			if p.options.Side == r.side {
 				buttons = append(buttons, gowaku.Keyed(p, railButton{panel: p}))
 			}
 		}
@@ -98,7 +102,7 @@ type railButton struct {
 
 func (b railButton) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	th, p := basic.ThemeOf(ctx), b.panel
-	press := interact.Pressable{Label: p.Title, OnPress: p.toggle, Build: func(s interact.PressState) core.Widget {
+	press := interact.Pressable{Label: p.options.Title, OnPress: p.toggle, Build: func(s interact.PressState) core.Widget {
 		var ground geom.Color
 		switch {
 		case p.shown():
@@ -107,8 +111,12 @@ func (b railButton) Build(ctx gowaku.BuildContext) gowaku.Widget {
 			ground = th.Color.Fill
 		}
 		return interact.FocusRing{Visible: s.FocusVisible, Radius: th.Radius.Control, Child: basic.Container{
-			Color: ground, Radius: th.Radius.Control, Padding: geom.All(theme.Space6),
-			Child: control.Badge{Count: p.count, Child: basic.Icon{Path: p.Icon, Color: th.Color.Ink2}},
+			Color: ground, Radius: th.Radius.Control,
+			// The count stays inside the button, since the edge of the window may be beside it.
+			Child: basic.Stack{Children: []gowaku.Widget{
+				basic.Pad(theme.Space6, basic.Icon{Path: p.options.Icon, Color: th.Color.Ink2}),
+				basic.Positioned{AnchorRight: true, Child: control.Badge{Count: p.count}},
+			}},
 		}}
 	}}
 	if p.count > 0 {
@@ -117,7 +125,7 @@ func (b railButton) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	if p.shown() {
 		press.State = semantics.Selected
 	}
-	return overlay.Tooltip{Message: p.Title, Beside: true, Child: press}
+	return overlay.Tooltip{Message: p.options.Title, Beside: true, Child: press}
 }
 
 // panelKey tells one opening of a panel from the next, and a failed one from a working one.
@@ -160,19 +168,27 @@ func (s *panelFrameState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	w := p.load.workbench
 	children := []gowaku.Widget{
 		basic.Row{Cross: layout.CrossCenter, Children: []gowaku.Widget{
-			basic.Expanded{Child: interact.Semantics{Role: semantics.RoleHeading, Level: 1, Label: p.Title,
-				Child: basic.Text{Content: p.Title, Style: th.Text.Title.WithMaxLines(1)}}},
-			control.Button{Label: "Close " + p.Title, Icon: icons.Close(), HideLabel: true, Style: control.ButtonQuiet, OnPress: s.close},
+			basic.Expanded{Child: interact.Semantics{Role: semantics.RoleHeading, Level: 1, Label: p.options.Title,
+				Child: basic.Text{Content: p.options.Title, Style: th.Text.Title.WithMaxLines(1)}}},
+			control.Button{Label: "Close " + p.options.Title, Icon: icons.Close(), HideLabel: true, Style: control.ButtonQuiet, OnPress: s.close},
 		}},
-		basic.Expanded{Child: core.ErrorBoundary{
+		basic.Expanded{Child: basic.Scroll{Child: core.ErrorBoundary{
 			Child: panelBody{panel: p, record: p.record},
 			Fallback: func(cause core.Panic) core.Widget {
-				return failure{name: p.Title, reason: cause.String()}
+				return failure{name: p.options.Title, reason: cause.String()}
 			},
-		}},
+		}}},
 	}
-	for _, q := range w.requests[p.key()] {
-		children = append(children, gowaku.Keyed(q, requestView{request: q}))
+	if requests := w.requests[p.key()]; len(requests) > 0 {
+		var views []gowaku.Widget
+		for _, q := range requests {
+			views = append(views, gowaku.Keyed(q, requestView{request: q}))
+		}
+		// However many there are, most of the panel stays the extension's. The newest is
+		// at the end, where the view opens.
+		children = append(children, interact.Semantics{Role: semantics.RoleGroup, Label: "Requests", Child: basic.ConstrainedBox{
+			MaxHeight: basic.WindowSizeOf(ctx).H / 3, Child: basic.Scroll{Fit: true, StickToEnd: true, Child: column(views...)},
+		}})
 	}
 	return interact.Actions{
 		Actions: []interact.Action{{Label: "Close panel", Shortcut: interact.Shortcut{Key: input.KeyEscape}, OnInvoke: s.close}},
@@ -191,7 +207,7 @@ type panelBody struct {
 	record string
 }
 
-func (b panelBody) Build(gowaku.BuildContext) gowaku.Widget { return b.panel.Build(b.record) }
+func (b panelBody) Build(gowaku.BuildContext) gowaku.Widget { return b.panel.options.Build(b.record) }
 
 type failure struct {
 	gowaku.StatelessBase
@@ -200,10 +216,10 @@ type failure struct {
 
 func (f failure) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	th := basic.ThemeOf(ctx)
-	return basic.Scroll{Child: column(
+	return column(
 		basic.Text{Content: f.name + " has failed.", Style: th.Text.Headline.WithColor(th.Color.Danger)},
 		basic.Text{Content: f.reason},
-	)}
+	)
 }
 
 // requestView shows how a request stands.
@@ -216,16 +232,16 @@ func (v requestView) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	th, q := basic.ThemeOf(ctx), v.request
 	w := q.panel.load.workbench
 	children := []gowaku.Widget{
-		basic.Text{Content: q.Title, Style: th.Text.Headline.WithMaxLines(2)},
+		basic.Text{Content: q.Title, Style: th.Text.Headline},
 	}
 	if q.Outcome == Unknown {
-		children = append(children, basic.Text{Content: "It is not known whether the change was saved."}, Details{Text: q.Reason})
+		children = append(children, basic.Text{Content: "It is not known whether this was done."}, Details{Text: q.Reason})
 	} else {
 		children = append(children, basic.Text{Content: strings.TrimSuffix(string(q.Outcome)+": "+q.Reason, ": ")})
 	}
 	var buttons []gowaku.Widget
 	if q.canRepeat() {
-		buttons = append(buttons, control.Button{Label: "Ask again", Hint: q.Title, Size: control.ButtonSmall, OnPress: func() { w.run(q) }})
+		buttons = append(buttons, control.Button{Label: "Ask again", Hint: q.Title, Size: control.ButtonSmall, OnPress: func() { w.repeat(q) }})
 	}
 	if q.Outcome == Refused || q.Outcome == Unknown {
 		buttons = append(buttons, control.Button{Label: "Dismiss", Hint: q.Title, Size: control.ButtonSmall, Style: control.ButtonQuiet,

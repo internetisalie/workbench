@@ -92,7 +92,7 @@ func (v settingsView) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	if len(rows) == 0 {
 		return basic.Text{Content: "No extension has settings."}
 	}
-	return basic.Scroll{Child: column(rows...)}
+	return column(rows...)
 }
 
 // column stacks children across the whole width.

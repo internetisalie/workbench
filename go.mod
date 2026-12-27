@@ -18,7 +18,6 @@ require (
 )
 
 require (
-	github.com/arnodel/strftime v0.1.6 // indirect
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/go-ozzo/ozzo-validation/v4 v4.7.0 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
 	"code.internetisalie.net/glimmer/component"
+	"github.com/bankai-tensei/gowaku/geom"
 	"github.com/bankai-tensei/gowaku/gowakutest"
 	"github.com/bankai-tensei/gowaku/input"
 	"github.com/bankai-tensei/gowaku/semantics"
@@ -125,7 +127,7 @@ func TestLostAnswerInTheWindow(t *testing.T) {
 	wait(tt, "waiting for an answer", false)
 	wait(tt, "It is not known whether", true)
 
-	wait(tt, "It is not known whether the change was saved.", true)
+	wait(tt, "It is not known whether this was done.", true)
 	line.Restore()
 	wait(tt, "NOTE-2 second", true)
 	wait(tt, "Shared is ", false)
@@ -136,6 +138,85 @@ func TestLostAnswerInTheWindow(t *testing.T) {
 	wait(tt, "Dismiss", false)
 	if n := notestest.Count(list(t, server, "Server"), "second"); n != 1 {
 		t.Fatalf("stored %d times", n)
+	}
+}
+
+// Nine unknown outcomes leave the list and the form their room. With DEMO_MANY_PICTURE set,
+// it writes a picture to that file.
+func TestManyUnknownOutcomes(t *testing.T) {
+	server := start(t, supply.InFile("Server", filepath.Join(t.TempDir(), "notes"), ""))
+	served := httptest.NewServer(supply.Handler(supply.Of(server, "Server")))
+	line := notestest.NewLine(t, served.URL)
+	t.Cleanup(func() { line.Cut(); served.CloseClientConnections(); served.Close() })
+	s := files(t)
+	s.shared = line.URL
+	options := gowakutest.Options{}
+	picture := os.Getenv("DEMO_MANY_PICTURE")
+	if picture != "" {
+		options.Scale = 2
+	}
+	_, tt := window(t, s, options)
+	outcomes := func() int { return len(tt.FindAll("Dismiss")) }
+	add := func(text string) {
+		tt.Tap("New note")
+		tt.Type(text)
+		tt.Tap("Add note")
+		wait(tt, "waiting for an answer", false)
+	}
+	tt.Tap("Shared")
+	wait(tt, "There are no notes.", true)
+	add("first")
+	wait(tt, "NOTE-1 first", true)
+	line.LoseNextAnswer()
+	const many = 9
+	for i := range many {
+		add(fmt.Sprintf("lost %d", i+1))
+	}
+	wait(tt, "Shared is unreachable", true)
+	if n := outcomes(); n != many {
+		t.Fatalf("%d outcomes", n)
+	}
+	if picture != "" {
+		tt.SaveScreenshot(picture)
+	}
+
+	rect := func(role semantics.Role, label string) geom.Rect {
+		t.Helper()
+		n, ok := tt.FindRole(role, label)
+		if !ok {
+			t.Fatalf("no %q\n%s", label, tt.Dump())
+		}
+		return n.Rect
+	}
+	requests, button := rect(semantics.RoleGroup, "Requests"), rect(semantics.RoleButton, "Add note")
+	row, field := rect(semantics.RoleListItem, "NOTE-1 first"), rect(semantics.RoleTextField, "New note")
+	if requests.Y+requests.H > 760 || button.Y+button.H > requests.Y || field.Y+field.H > button.Y || field.Y-row.Y < 100 {
+		t.Fatalf("list from %v, field %v, button %v, requests %v", row, field, button, requests)
+	}
+	tt.Tap("NOTE-1 first") // fails if it is covered
+	tt.Tap("Text of NOTE-1")
+	tt.Tap("New note")
+	for _, warning := range tt.Warnings() {
+		t.Error(warning)
+	}
+
+	tt.ScrollAt(rect(semantics.RoleGroup, "Requests").Center(), 0, 100, 0)
+	tt.Tap("Dismiss") // the first
+	wait(tt, "Add “lost 1”", false)
+	tt.ScrollAt(rect(semantics.RoleGroup, "Requests").Center(), 0, -100, 0)
+	for left := many - 1; left > 0; left-- { // from the last
+		all := tt.FindAll("Dismiss")
+		at := all[len(all)-1].Rect.Center()
+		if !rect(semantics.RoleGroup, "Requests").Contains(at) {
+			t.Fatalf("the last of %d outcomes is out of reach", left)
+		}
+		tt.TapAt(at)
+		if n := outcomes(); n != left-1 {
+			t.Fatalf("%d outcomes, want %d", n, left-1)
+		}
+	}
+	if _, ok := tt.Find("Requests"); ok {
+		t.Fatal("an empty list of requests is left")
 	}
 }
 

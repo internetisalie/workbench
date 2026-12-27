@@ -32,7 +32,7 @@ type Instance struct {
 func New(source string, retry time.Duration, instances ...Instance) workbench.Extension {
 	x := &index{lists: make([][]notes.Note, len(instances)), instances: instances}
 	return luaext.New(luaext.Options{
-		Name: Name, Source: source,
+		Name: Name, Source: source, Side: workbench.Right,
 		Modules: map[string]luaext.Module{"notes": {"all": x.all, "having": x.having}},
 		Watch: func(ctx context.Context, changed func()) {
 			var following sync.WaitGroup

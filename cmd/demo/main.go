@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"runtime"
 	"strings"
 	"time"
 
@@ -143,15 +144,18 @@ func run(ctx context.Context, table *component.Plan, s settings) (err error) {
 	for _, ext := range extensions(w, host, s) {
 		_ = w.Load(ext) // its panel shows the error
 	}
-	return gowaku.Run(gowaku.App{Title: "Workbench demo", Width: 1200, Height: 760, Home: w.Window()})
+	return gowaku.Run(gowaku.App{Title: "Workbench demo", Width: 1200, Height: 760, MinSize: workbench.MinSize, Home: w.Window()})
 }
 
 type welcome struct{ gowaku.StatelessBase }
 
 func (welcome) Build(ctx gowaku.BuildContext) gowaku.Widget {
-	th := basic.ThemeOf(ctx)
+	th, control := basic.ThemeOf(ctx), "Ctrl"
+	if runtime.GOOS == "darwin" {
+		control = "Cmd"
+	}
 	return basic.Center{Child: basic.VStack(
 		basic.Text{Content: "Workbench demo", Style: th.Text.LargeTitle},
-		basic.Text{Content: "Ctrl+1, 2 and 3 open the notes. Ctrl+Shift+P finds every command."},
+		basic.Text{Content: fmt.Sprintf("%[1]s+1, 2 and 3 open the notes. %[1]s+Shift+P finds every command.", control)},
 	)}
 }

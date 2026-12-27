@@ -67,12 +67,28 @@ func (r reference) open(p place) {
 // maxLinked is how much of a text is searched for links, in bytes.
 const maxLinked = 64 << 10
 
+var blankLine = regexp.MustCompile(`\n[ \t\r]*\n`)
+
+// searched returns the part of a text that is searched for links. It ends with a paragraph,
+// since half a reference could be another one.
+func searched(text string) string {
+	if len(text) <= maxLinked {
+		return text
+	}
+	blank := blankLine.FindAllStringIndex(text[:maxLinked], -1)
+	if len(blank) == 0 {
+		return ""
+	}
+	return text[:blank[len(blank)-1][0]]
+}
+
 // references finds the links in a text. Where matches overlap, the first one wins, then the
 // longest, then the one whose extension has the first name in the alphabet.
 func (w *Workbench) references(owner, text string) []reference {
 	loads := slices.SortedFunc(slices.Values(w.loads), func(a, b *Load) int { return cmp.Compare(a.name, b.name) })
 	var found []reference
-	runs := proseIn(text[:min(len(text), maxLinked)])
+	text = searched(text)
+	runs, addresses := proseIn(text), addressesIn(text)
 	for _, l := range loads {
 		for _, link := range l.links {
 			known := map[string][]place{}
@@ -80,7 +96,7 @@ func (w *Workbench) references(owner, text string) []reference {
 				for _, at := range link.Pattern.FindAllStringIndex(text[run.start:run.end], -1) {
 					r := reference{start: run.start + at[0], end: run.start + at[1], from: l}
 					r.text = text[r.start:r.end]
-					if !canLink(text, r.start, r.end) {
+					if !canLink(text, r.start, r.end) || addresses.contain(r.start) {
 						continue
 					}
 					places, ok := known[r.text]
@@ -109,9 +125,13 @@ func (w *Workbench) references(owner, text string) []reference {
 }
 
 func (w *Workbench) places(l *Load, link Link, match, owner string) []place {
+	if l.failing {
+		return nil
+	}
 	var targets []Target
 	err := contain(func() error { targets = link.Targets(match, owner); return nil })
 	if err != nil {
+		l.failing = true               // so it is not asked again until then
 		w.post(func() { l.fail(err) }) // not while drawing
 		return nil
 	}
@@ -121,7 +141,7 @@ func (w *Workbench) places(l *Load, link Link, match, owner string) []place {
 		if to == nil || to.ended || owner != "" && owner != t.Extension {
 			continue
 		}
-		if i := slices.IndexFunc(to.panels, func(p *Panel) bool { return p.ID == t.Panel }); i >= 0 {
+		if i := slices.IndexFunc(to.panels, func(p *Panel) bool { return p.options.ID == t.Panel }); i >= 0 {
 			places = append(places, place{to.panels[i], t.Record, cmp.Or(t.Label, t.Extension)})
 		}
 	}
@@ -138,16 +158,15 @@ func (p prose) Build(gowaku.BuildContext) gowaku.Widget {
 	linked := linkedProse{references: map[string]reference{}}
 	var source, key strings.Builder
 	end := 0
-	for _, r := range p.workbench.references(p.owner, p.text) {
-		address := linkAddress(r.text)
-		if _, ok := linked.references[address]; !ok {
-			linked.references[address] = r
-			fmt.Fprintf(&key, "%d %q", r.from.number, address)
-			for _, to := range r.places {
-				fmt.Fprintf(&key, " %d %q %q %q", to.panel.load.number, to.panel.ID, to.record, to.label)
-			}
-			key.WriteByte('\n')
+	for i, r := range p.workbench.references(p.owner, p.text) {
+		// An author who writes an address like this cannot know the random part.
+		address := fmt.Sprintf("link:%s-%d", p.workbench.secret, i)
+		linked.references[address] = r
+		fmt.Fprintf(&key, "%d", r.from.number)
+		for _, to := range r.places {
+			fmt.Fprintf(&key, " %d %q %q %q", to.panel.load.number, to.panel.options.ID, to.record, to.label)
 		}
+		key.WriteByte('\n')
 		fmt.Fprintf(&source, "%s[%s](%s)", p.text[end:r.start], r.text, address)
 		end = r.end
 	}

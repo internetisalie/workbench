@@ -192,6 +192,66 @@ func TestLinksAreFoundInProseOnly(t *testing.T) {
 	}
 }
 
+// What a pattern finds has to be plain, too.
+func TestMatchesWithMarksAreNoLinks(t *testing.T) {
+	a, p := new(records), new(page)
+	_, tt := open(t, a.extension("A", workbench.Left), p.extension(), linking("Links", `<[^>]*>|x[^x]*x|`, "A"))
+	tt.Tap("Page")
+	for source, want := range map[string][]string{
+		"xax x-_-x xa bx":               {"xax", "x-_-x", "xa bx"},
+		"x[x x]x x~x x!x x|x x>x x\\-x": nil,
+	} {
+		p.show(tt, "", source)
+		if got := links(tt); !slices.Equal(got, want) {
+			t.Errorf("%q has the links %q, want %q", source, got, want)
+		}
+	}
+}
+
+// The same text can lead to different places, by which extension recognises it where.
+func TestSameTextOfTwoExtensions(t *testing.T) {
+	a, b, p := new(records), new(records), new(page)
+	_, tt := open(t, a.extension("A", workbench.Left), b.extension("B", workbench.Left), p.extension(),
+		linking("Second", `R\d`, "B"), linking("First", `\bR\d`, "A"))
+	tt.Tap("Page")
+	p.show(tt, "", "xR1 and R1 and [mine](link:R1)")
+	both := tt.FindAllRole(semantics.RoleLink, "R1")
+	if len(both) != 2 {
+		t.Fatal(tt.Dump())
+	}
+	tapLink(t, tt, "mine")
+	sees(t, tt, "Close A", false)
+	sees(t, tt, "Close B", false)
+	tt.TapAt(both[0].Rect.Center())
+	sees(t, tt, "B shows R1", true)
+	tt.TapAt(both[1].Rect.Center()) // both know it, and First comes before Second
+	sees(t, tt, "A shows R1", true)
+}
+
+func TestLongTextIsSearchedUpToAParagraph(t *testing.T) {
+	a, p := new(records), new(page)
+	_, tt := open(t, a.extension("A", workbench.Left), p.extension(), linking("Links", `R\d+`, "A"))
+	tt.Tap("Page")
+	const limit = 64 << 10
+	filler := func(n int) string { return strings.Repeat("a b ", n/4+1)[:n] }
+	for name, c := range map[string]struct {
+		text string
+		want []string
+	}{
+		"across the limit": {"R1\n \n" + filler(limit-7) + "R12", []string{"R1"}},
+		"one paragraph":    {"R1 " + filler(limit), nil},
+		"just fits":        {"R1 " + filler(limit-6) + "R12", []string{"R1", "R12"}},
+	} {
+		if name == "across the limit" && c.text[:limit][limit-2:] != "R1" {
+			t.Fatal("the text is not cut where it should be")
+		}
+		p.show(tt, "", c.text)
+		if got := links(tt); !slices.Equal(got, c.want) {
+			t.Errorf("%s: links %q, want %q", name, got, c.want)
+		}
+	}
+}
+
 // texts returns what a reader sees of a tree.
 func texts(tt *gowakutest.Tester) string {
 	var all []string
@@ -250,12 +310,16 @@ func TestCopyGivesTheOriginalText(t *testing.T) {
 }
 
 func TestFailingLinkIsContained(t *testing.T) {
-	p := new(page)
+	p, asked := new(page), 0
 	_, tt := open(t, p.extension(), workbench.Extension{Name: "Links", Start: func(l *workbench.Load) error {
-		l.Link(workbench.Link{Pattern: regexp.MustCompile(`R\d`), Targets: func(string, string) []workbench.Target { panic("no map") }})
+		l.Link(workbench.Link{Pattern: regexp.MustCompile(`R\d`), Targets: func(string, string) []workbench.Target { asked++; panic("no map") }})
 		return nil
 	}})
 	tt.Tap("Page")
+	p.show(tt, "", "see R1, R2 and R3")
+	if asked != 1 {
+		t.Fatalf("asked %d times after a failure", asked)
+	}
 	p.show(tt, "", "see R1")
 	sees(t, tt, "see R1", true)
 	tt.Tap("Links")

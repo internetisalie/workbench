@@ -120,8 +120,15 @@ type view struct {
 
 type viewState struct {
 	gowaku.StateOf[view]
-	draft string  // of a new note
-	edit  *string // the new text of the record, or nil if it was not touched
+	draft string // of a new note
+	edit  *edit  // of the record, or nil if its text was not touched
+}
+
+// edit is a new text of a note. Once it is saved, it stays only until the list has moved on
+// from the text it replaced: from then on the field follows the list again.
+type edit struct {
+	text, replaced string
+	saved          bool
 }
 
 func (view) CreateState() gowaku.State { return &viewState{} }
@@ -130,6 +137,20 @@ func (s *viewState) DidUpdateWidget(old gowaku.Widget) {
 	if old.(view).record != s.Widget().record {
 		s.edit = nil
 	}
+	if s.edit != nil && s.edit.saved {
+		if note, ok := s.note(); ok && note.Text != s.edit.replaced {
+			s.edit = nil
+		}
+	}
+}
+
+// note returns the record as the list has it.
+func (s *viewState) note() (notes.Note, bool) {
+	all, id := s.Widget().x.now.List.Notes, s.Widget().record
+	if i := slices.IndexFunc(all, func(n notes.Note) bool { return n.ID == id }); i >= 0 {
+		return all[i], true
+	}
+	return notes.Note{}, false
 }
 
 func (s *viewState) Build(ctx gowaku.BuildContext) gowaku.Widget {
@@ -141,7 +162,8 @@ func (s *viewState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	if x.now.Known && x.now.Err != nil {
 		children = append(children, notice(ctx, "This list may be old."))
 	}
-	children = append(children, basic.Expanded{Child: s.list(ctx)})
+	// A long list scrolls by itself, so that what is below it stays near.
+	children = append(children, basic.ConstrainedBox{MinHeight: 120, MaxHeight: max(120, basic.WindowSizeOf(ctx).H/3), Child: s.list(ctx)})
 	if s.Widget().record != "" {
 		children = append(children, s.editor())
 	}
@@ -149,14 +171,25 @@ func (s *viewState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 		field.Input{Label: "New note", Value: s.draft, OnChange: func(v string) { s.SetState(func() { s.draft = v }) }},
 		basic.HStack(x.panel.Button("Add note", control.ButtonPrimary, x.write("", s.draft, s.added(s.draft)))),
 	)
-	return basic.Column{Cross: layout.CrossStretch, Spacing: theme.Space12, Children: children}
+	return basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Spacing: theme.Space12, Children: children}
 }
 
-// added clears the field once the note is stored, unless something else was typed since.
+// added clears the field once the note is stored, unless something else was typed since. It
+// does so too if that is not known: the request keeps the text and can be asked again, and
+// another one could store the note twice.
 func (s *viewState) added(text string) func(workbench.Result) {
 	return func(result workbench.Result) {
-		if result.Outcome == workbench.Accepted && s.draft == text {
+		if result.Outcome != workbench.Refused && s.draft == text {
 			s.SetState(func() { s.draft = "" })
+		}
+	}
+}
+
+// saved lets the field follow the list again, unless something else was typed since.
+func (s *viewState) saved(text, replaced string) func(workbench.Result) {
+	return func(result workbench.Result) {
+		if result.Outcome == workbench.Accepted && s.edit != nil && s.edit.text == text {
+			s.SetState(func() { s.edit = &edit{text: text, replaced: replaced, saved: true} })
 		}
 	}
 }
@@ -197,25 +230,24 @@ func (s *viewState) list(ctx gowaku.BuildContext) gowaku.Widget {
 		}
 		rows = append(rows, gowaku.Keyed(note.ID, row))
 	}
-	return basic.Scroll{Child: basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Children: rows}}
+	return basic.Scroll{Fit: true, Child: basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Children: rows}}
 }
 
 // editor changes the text of the record that is shown.
 func (s *viewState) editor() gowaku.Widget {
 	x, id := s.Widget().x, s.Widget().record
-	i := slices.IndexFunc(x.now.List.Notes, func(n notes.Note) bool { return n.ID == id })
-	if i < 0 {
+	note, ok := s.note()
+	if !ok {
 		return basic.Text{Content: id + " is not in this list."}
 	}
-	text := x.now.List.Notes[i].Text
-	read := x.load.Prose(x.Instance, text) // with its links, while the field has the source
+	text := note.Text
 	if s.edit != nil {
-		text = *s.edit
+		text = s.edit.text
 	}
 	return basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Spacing: theme.Space8, Children: []gowaku.Widget{
-		read,
-		gowaku.Keyed(id, field.Input{Label: "Text of " + id, Value: text, OnChange: func(v string) { s.SetState(func() { s.edit = &v }) }}),
-		basic.HStack(x.panel.Button("Save", control.ButtonNormal, x.write(id, text, nil))),
+		x.load.Prose(x.Instance, note.Text), // with its links, while the field has the source
+		gowaku.Keyed(id, field.Input{Label: "Text of " + id, Value: text, OnChange: func(v string) { s.SetState(func() { s.edit = &edit{text: v} }) }}),
+		basic.HStack(x.panel.Button("Save", control.ButtonNormal, x.write(id, text, s.saved(text, note.Text)))),
 	}}
 }
 

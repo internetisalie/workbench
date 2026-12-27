@@ -1,7 +1,9 @@
 package workbench
 
 import (
-	"net/url"
+	"cmp"
+	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -75,6 +77,9 @@ func canLink(source string, start, end int) bool {
 		return false
 	}
 	before, after := source[:start], source[end:]
+	if strings.HasPrefix(after, "&") { // it may stand for a letter or a digit
+		return false
+	}
 	if strings.HasSuffix(before, "!") || strings.HasSuffix(before, "\\") || strings.HasSuffix(before, "]") {
 		return false
 	}
@@ -92,17 +97,29 @@ func canLink(source string, start, end int) bool {
 		(!plain(marker) || outside != "" && !unicode.IsSpace(next) && !strings.ContainsRune(".,;:?", next)) {
 		return false
 	}
-	// The toolkit makes a link of an address without any marks.
-	word := before[strings.LastIndexFunc(before, unicode.IsSpace)+1:] + match
-	if i := strings.IndexFunc(after, unicode.IsSpace); i >= 0 {
-		after = after[:i]
-	}
-	word += after
-	return !strings.Contains(word, "://") && !strings.Contains(word, "www.") && !strings.Contains(word, "@")
+	return true
 }
 
 // plain reports whether marker is one or two of the same character.
 func plain(marker string) bool { return len(marker) == 1 || len(marker) == 2 && marker[0] == marker[1] }
 
-// linkAddress is what a link to match has in the source.
-func linkAddress(match string) string { return "link:" + url.PathEscape(match) }
+var words = regexp.MustCompile(`\S+`)
+
+// addresses are the words that the toolkit may make a link of without any marks, in order.
+type addresses []run
+
+func addressesIn(source string) addresses {
+	var all addresses
+	for _, at := range words.FindAllStringIndex(source, -1) {
+		word := source[at[0]:at[1]]
+		if strings.Contains(word, "://") || strings.Contains(word, "www.") || strings.Contains(word, "@") {
+			all = append(all, run{at[0], at[1]})
+		}
+	}
+	return all
+}
+
+func (a addresses) contain(at int) bool {
+	i, _ := slices.BinarySearchFunc(a, at, func(r run, at int) int { return cmp.Compare(r.end, at+1) })
+	return i < len(a) && a[i].start <= at
+}

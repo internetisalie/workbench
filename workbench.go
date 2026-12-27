@@ -9,6 +9,7 @@ package workbench
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"log/slog"
 	"runtime/debug"
@@ -29,6 +30,7 @@ type Workbench struct {
 	open    [2]*Panel // by Side
 	opening int       // numbers each opening of a panel
 	loading int       // numbers each loading of an extension
+	secret  string    // in the addresses of links
 	// These outlive panels and loads. They are kept by extension and panel or setting.
 	requests map[string][]*request
 	values   map[string]any
@@ -40,7 +42,7 @@ type Workbench struct {
 
 // New returns a workbench with home in the middle of its window. Requests run under ctx.
 func New(ctx context.Context, home gowaku.Widget) *Workbench {
-	w := &Workbench{ctx: ctx, home: home, requests: map[string][]*request{}, values: map[string]any{}}
+	w := &Workbench{ctx: ctx, home: home, secret: rand.Text(), requests: map[string][]*request{}, values: map[string]any{}}
 	_ = w.Load(settingsExtension(w)) // a failure shows in its panel, like any other
 	return w
 }
@@ -52,7 +54,7 @@ func (w *Workbench) Load(ext Extension) error {
 		return fmt.Errorf("extension %q is already loaded", ext.Name)
 	}
 	w.loading++
-	l := &Load{workbench: w, name: ext.Name, number: w.loading}
+	l := &Load{workbench: w, name: ext.Name, number: w.loading, side: ext.Side}
 	l.ctx, l.cancel = context.WithCancel(w.ctx)
 	w.loads = append(w.loads, l)
 	err := contain(func() error { return ext.Start(l) })
@@ -93,7 +95,7 @@ func (w *Workbench) Close() {
 func (w *Workbench) Open(extension, panel, record string) error {
 	if l := w.find(extension); l != nil {
 		for _, p := range l.panels {
-			if p.ID == panel {
+			if p.options.ID == panel {
 				p.Open(record)
 				return nil
 			}
@@ -168,11 +170,11 @@ func (l *Load) fail(err error) {
 	l.end()
 	l.commands, l.settings, l.links = nil, nil, nil
 	if len(l.panels) == 0 {
-		l.panels = []*Panel{{PanelOptions: PanelOptions{ID: "failed", Title: l.name}, load: l}}
+		l.panels = []*Panel{{options: PanelOptions{ID: "failed", Title: l.name, Side: l.side}, load: l}}
 	}
 	for _, p := range l.panels {
-		p.Icon, p.count = icons.Warning(), 0
-		p.Build = func(string) gowaku.Widget { return failure{name: l.name, reason: err.Error()} }
+		p.options.Icon, p.count = icons.Warning(), 0
+		p.options.Build = func(string) gowaku.Widget { return failure{name: l.name, reason: err.Error()} }
 	}
 	l.workbench.changed()
 }

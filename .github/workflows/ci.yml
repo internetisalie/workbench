@@ -20,4 +20,4 @@ jobs:
       - run: test -z "$(gofmt -l . | tee /dev/stderr)"
       - run: go vet $PACKAGES
       - run: CGO_ENABLED=0 go build $PACKAGES
-      - run: go test -race $PACKAGES
+      - run: go test -race -count=1 $PACKAGES
