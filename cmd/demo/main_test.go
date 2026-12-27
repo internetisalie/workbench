@@ -191,6 +191,10 @@ func TestManyUnknownOutcomes(t *testing.T) {
 	if requests.Y+requests.H > 760 || button.Y+button.H > requests.Y || field.Y+field.H > button.Y || field.Y-row.Y < 100 {
 		t.Fatalf("list from %v, field %v, button %v, requests %v", row, field, button, requests)
 	}
+	all := tt.FindAll("Dismiss")
+	if !requests.Contains(all[many-1].Rect.Center()) {
+		t.Fatal("the newest outcome is not in view")
+	}
 	tt.Tap("NOTE-1 first") // fails if it is covered
 	tt.Tap("Text of NOTE-1")
 	tt.Tap("New note")

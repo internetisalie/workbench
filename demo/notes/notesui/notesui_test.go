@@ -278,6 +278,28 @@ func TestFieldFollowsAfterSave(t *testing.T) {
 	}
 }
 
+// The answer to a save leaves alone what was typed since.
+func TestTypingGoesOnWhileSaving(t *testing.T) {
+	m := with("one")
+	w, tt := show(t, m)
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "NOTE-1 one")
+	tt.Tap("Text of NOTE-1")
+	tt.Type("!")
+	saved := value(t, tt, "Text of NOTE-1")
+	m.hold = make(chan struct{})
+	tt.Tap("Save")
+	tt.Tap("Text of NOTE-1")
+	tt.Type("?")
+	typed := value(t, tt, "Text of NOTE-1")
+	close(m.hold)
+	wait(tt, "NOTE-1 "+saved)
+	tt.WaitUntil(func() bool { _, ok := tt.Find("waiting for an answer"); return !ok }, 0)
+	if v := value(t, tt, "Text of NOTE-1"); v != typed || v == saved {
+		t.Fatalf("%q became %q", typed, v)
+	}
+}
+
 // Until the list has the saved text, the field must not fall back to the old one.
 func TestFieldKeepsTheSavedTextUntilTheListHasIt(t *testing.T) {
 	m := with("one")
