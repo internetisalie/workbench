@@ -107,7 +107,7 @@ type Result struct {
 var (
 	// ErrTooOld asks for a new list.
 	ErrTooOld = errors.New("changes since that position are no longer kept")
-	// ErrUnreachable means that a server gave no usable answer.
+	// ErrUnreachable means that a server gave no answer.
 	ErrUnreachable = errors.New("the notes server cannot be reached")
 	// ErrStopped means that the service is not running.
 	ErrStopped = errors.New("the notes service is not running")

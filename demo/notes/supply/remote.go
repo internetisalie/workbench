@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -29,6 +31,9 @@ func Handler(service notes.Notes) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /notes", func(w http.ResponseWriter, r *http.Request) {
 		list, err := service.List(r.Context())
+		if list.Notes == nil {
+			list.Notes = []notes.Note{} // so that a client can tell none from no answer
+		}
 		answer(w, list, err)
 	})
 	mux.HandleFunc("GET /notes/changes", func(w http.ResponseWriter, r *http.Request) {
@@ -39,6 +44,9 @@ func Handler(service notes.Notes) http.Handler {
 			return
 		}
 		changes, err := service.Changes(r.Context(), notes.Position(after), min(wait, maxWait))
+		if changes == nil {
+			changes = []notes.Change{}
+		}
 		answer(w, changes, err)
 	})
 	mux.HandleFunc("POST /notes", func(w http.ResponseWriter, r *http.Request) {
@@ -117,11 +125,29 @@ func (c *client) Shutdown() error {
 }
 
 func (c *client) List(ctx context.Context) (list notes.List, err error) {
-	return list, c.ask(ctx, 0, http.MethodGet, "/notes", nil, &list)
+	err = c.ask(ctx, 0, http.MethodGet, "/notes", nil, &list, func() bool {
+		return list.Notes != nil && !slices.ContainsFunc(list.Notes, incomplete)
+	})
+	if err != nil {
+		return notes.List{}, err
+	}
+	return list, nil
 }
 
 func (c *client) Changes(ctx context.Context, after notes.Position, wait time.Duration) (changes []notes.Change, err error) {
-	return changes, c.ask(ctx, wait, http.MethodGet, fmt.Sprintf("/notes/changes?after=%d&wait=%s", after, wait), nil, &changes)
+	path := fmt.Sprintf("/notes/changes?after=%d&wait=%s", after, wait)
+	err = c.ask(ctx, wait, http.MethodGet, path, nil, &changes, func() bool {
+		for i, change := range changes {
+			if change.At != after+notes.Position(i+1) || incomplete(change.Note) {
+				return false
+			}
+		}
+		return changes != nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return changes, nil
 }
 
 // Write cannot tell a request that never arrived from one whose answer was lost: also
@@ -130,19 +156,29 @@ func (c *client) Write(ctx context.Context, request notes.Request) (result notes
 	if err := request.Check(); err != nil {
 		return notes.Result{Outcome: notes.Refused, Reason: err.Error()}
 	}
-	if err := c.ask(ctx, 0, http.MethodPost, "/notes", request, &result); err != nil {
+	err := c.ask(ctx, 0, http.MethodPost, "/notes", request, &result, func() bool {
+		return result.Outcome == notes.Accepted && !incomplete(result.Note) ||
+			(result.Outcome == notes.Refused || result.Outcome == notes.Unknown) && result.Reason != ""
+	})
+	if err != nil {
 		return notes.Result{Outcome: notes.Unknown, Reason: err.Error()}
 	}
 	return result
 }
 
+func incomplete(n notes.Note) bool { return n.ID == "" || n.Text == "" }
+
 var errAnswer = errors.New("the server answered")
 
-// ask sends one request and reports to the health of the connection how it went.
-func (c *client) ask(ctx context.Context, wait time.Duration, method, path string, body, into any) error {
+// ask sends one request and reports to the health of the connection how it went. An answer
+// counts only if usable accepts what was read into into.
+func (c *client) ask(ctx context.Context, wait time.Duration, method, path string, body, into any, usable func() bool) error {
 	bounded, cancel := context.WithTimeout(ctx, wait+answerTime)
 	defer cancel()
 	err := c.send(bounded, method, path, body, into)
+	if err == nil && !usable() {
+		err = fmt.Errorf("%w with something that makes no sense", errAnswer)
+	}
 	switch {
 	case err == nil || errors.Is(err, notes.ErrTooOld):
 		c.connection.Report(component.Ready, "")
@@ -174,7 +210,14 @@ func (c *client) send(ctx context.Context, method, path string, body, into any) 
 	defer func() { _ = response.Body.Close() }()
 	switch response.StatusCode {
 	case http.StatusOK:
-		return json.NewDecoder(response.Body).Decode(into)
+		content, err := io.ReadAll(response.Body)
+		if err != nil {
+			return err // cut off on the way
+		}
+		if err = json.Unmarshal(content, into); err != nil {
+			return fmt.Errorf("%w with something else than notes: %w", errAnswer, err)
+		}
+		return nil
 	case http.StatusGone:
 		return notes.ErrTooOld
 	default:

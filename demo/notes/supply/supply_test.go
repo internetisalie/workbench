@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -203,5 +204,25 @@ func TestServerWithoutItsStore(t *testing.T) {
 	state(t, host, "Shared", component.Failed)
 	if _, err := supply.Of(host, "Shared").List(t.Context()); err == nil || errors.Is(err, notes.ErrUnreachable) {
 		t.Fatal(err)
+	}
+}
+
+// An answer without sense is never taken for an empty list or for an outcome.
+func TestUnusableAnswers(t *testing.T) {
+	for _, body := range []string{"", "null", "{}", "[]", "[{}]", "hello", `{"outcome":"accepted"}`, `{"outcome":"refused"}`, `{"outcome":"maybe","reason":"x"}`, `{"notes":[{}]}`} {
+		served := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) }))
+		t.Cleanup(served.Close)
+		host := start(t, supply.FromServer("Shared", served.URL, "", every))
+		service := supply.Of(host, "Shared")
+		if list, err := service.List(t.Context()); err == nil || list.Notes != nil {
+			t.Errorf("%q: list %+v, %v", body, list, err)
+		}
+		if changes, err := service.Changes(t.Context(), 0, 0); (err == nil) != (body == "[]") || len(changes) != 0 {
+			t.Errorf("%q: changes %+v, %v", body, changes, err)
+		}
+		if r := service.Write(t.Context(), notes.Request{Number: "1", Text: "x"}); r.Outcome != notes.Unknown || r.Reason == "" {
+			t.Errorf("%q: %+v", body, r)
+		}
+		state(t, host, "Shared", component.Failed)
 	}
 }
