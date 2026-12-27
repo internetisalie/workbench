@@ -18,14 +18,16 @@ Checking this brief against the code showed places where the two do not fit, and
 - Starting and stopping order follow the required links only.
 - A component gets an optional service as a handle, not as a value. Calls through it are refused until the provider is ready and again once it is withdrawn, so it may not be relied on during start.
 - Withdrawing a provider also withdraws those that require it. Those with an optional link go on, degraded.
-- An optional link needs a grant like any other. If its provider is missing, the plan shows that and the start goes on; a missing required one still stops everything (proof 13).
+- There are no separate grants. The product's table names, for each service a component takes from another instance, the instance that supplies it. Without that entry nothing outside the instance can be reached, so the entry is the grant.
+- If the provider of an optional link is missing, the plan shows that and the start goes on; a missing required one still stops everything (proof 13).
 
-**P2. Deadline for shutdown** (proposal). The registry's `Close` and `Disable` wait without limit for calls and stop hooks. They take a context instead, and so does each stop hook. One deadline covers the whole shutdown, not each component. When it passes, shutdown returns an error naming what is still running. A store is never closed under a running call: its cleanup goes on in the background, still happens once, and the component is not reported as stopped before that. No replacement on the same store starts until then.
+**P2. Deadline for shutdown** (proposal). The registry's `Close` and `Disable` wait without limit for calls and stop hooks. They get a deadline instead. One deadline covers the whole shutdown, not each component. When it passes, shutdown returns an error naming what is still running. A store is never closed under a running call: its cleanup goes on in the background, still happens once, and the component is not reported as stopped before that. No replacement on the same store starts until then. A stop hook is not told the deadline: the host stops waiting for it, but cannot ask it to hurry.
 
 **P3. An answer that arrives during shutdown** (proposal). The registry drops it, also when it is a success, and returns the same error as for a call it never let in. A saved note would look refused.
 
 - Never let in: **refused**. Nothing happened.
-- Let in, but its answer dropped: a different error, and for an effect the outcome is **unknown**, with its operation number.
+- Let in, and the answer arrives: it is delivered as it is, so a saved note is **accepted**.
+- Let in, and the call fails while its provider is withdrawn: a different error, and for an effect the outcome is **unknown**, with its operation number.
 - An embedded store keeps operation numbers together with its notes, so that asking again with the same number after a restart gives the recorded result and stores nothing twice.
 
 **P4. A press on a link or button whose target changes** (proposal). Gowaku's Markdown links and its `Pressable` act on release, with the target that is current then. Tried with `gowakutest`: with the target switched between press and release, both acted on the new one. Proofs 3 and 12 forbid that. A `Listener` around them cannot note the target at the press, because a press taken by the link or button never reaches it. So the workbench gives the widget an identity made from its fixed targets (full ID, instance, generation) with `core.Keyed`. When a target changes, the widget is replaced and the old press ends with it. In the same trial nothing happened on release, and a fresh press acted on the new target. The host's own check of the target stays. Gowaku is not changed.
@@ -35,6 +37,8 @@ Checking this brief against the code showed places where the two do not fit, and
 **P6. `NOTE-12` in a text that belongs to no instance, when exactly one instance has that note** (proposal). The link opens it directly. The decision covers only the case where more than one has it.
 
 **P7. Proofs 7 and 8 again in the workbench** (proposal). The component host's pull request runs them against its own small test version. The real notes component, server and client come with the first workbench pull request, so both proofs run again there, against that code.
+
+**P8. A component that fails to start** (proposal). The registry then closes everything it had started and returns no registry, while proof 1 needs "Home" to work on. A failing start is contained instead: it takes down its own instance and those that require it, and health reports it.
 
 ## What the workbench is
 
@@ -168,7 +172,7 @@ The workbench's CI has no access to Glimmer and no token for it. It runs only wh
 
 ## Given
 
-- The component registry of the first product, about 325 lines of Go, at the end of this brief, as the starting point. P1, P2 and P3 say where it has to change.
+- The component registry of the first product, about 325 lines of Go, at the end of this brief, as the starting point. P1, P2, P3 and P8 say where it has to change.
 - Glimmer for starting and stopping and for containers: a fresh container per component instance, never a clone. Only the product imports Glimmer's process start; the component host says exactly which part of Glimmer it uses, which it had to add and why.
 - `containers` v0.10.0 for the integration tests, from its public repository, in the tests only.
 - The interface toolkit Gowaku and the Lua runtime golua, both from their public forks, unchanged. Something missing there is reported, not patched.
@@ -203,7 +207,7 @@ The result is reviewed independently before anything depends on it. Step 2 puts 
 
 ## The component registry to start from
 
-This is the code as it was supplied. P1, P2 and P3 propose changes to it; they are not made here.
+This is the code as it was supplied. P1, P2, P3 and P8 propose changes to it; they are not made here.
 
 `component.go`:
 
