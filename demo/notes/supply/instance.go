@@ -7,32 +7,27 @@ import (
 
 	"github.com/internetisalie/workbench/demo/notes"
 
-	"code.internetisalie.net/glimmer/component"
+	"code.internetisalie.net/glimmer/inject/v2"
 )
 
 // Of returns the notes of a running instance, whatever supplies them, for code that does
-// not know the component host. If the instance is not running, or once it has stopped,
-// every call says so. The notes of a later generation are never reached.
-func Of(host *component.Host, instance string) notes.Notes {
-	link, err := component.Open[notes.Notes](host, instance, Service)
-	if err != nil {
-		link = nil
-	}
-	return borrowed{link}
+// not know the host. If the instance is not running, or once it has stopped, every call
+// says so. A later instance of the same name is never reached.
+func Of(host *Host, instance string) notes.Notes {
+	host.mu.Lock()
+	defer host.mu.Unlock()
+	return borrowed{host.handles[instance]}
 }
 
 type borrowed struct {
-	link *component.Link[notes.Notes]
+	handle *inject.Handle[notes.Notes]
 }
 
-// call translates the refusal of the component host into one of the contract.
+// call translates the refusal of the container into one of the contract.
 func call[R any](ctx context.Context, b borrowed, fn func(context.Context, notes.Notes) (R, error)) (R, error) {
 	var none R
-	if b.link == nil {
-		return none, notes.ErrStopped
-	}
-	result, err := component.Call(ctx, b.link, fn)
-	if errors.Is(err, component.ErrUnavailable) {
+	result, err := inject.Call(ctx, b.handle, fn)
+	if errors.Is(err, inject.ErrUnavailable) {
 		return none, notes.ErrStopped
 	}
 	return result, err
@@ -56,14 +51,4 @@ func (b borrowed) Write(ctx context.Context, r notes.Request) notes.Result {
 		return notes.Result{Outcome: notes.Refused, Reason: err.Error()}
 	}
 	return result
-}
-
-// Health returns the health of one instance, as the host works it out.
-func Health(host *component.Host, instance string) component.View {
-	for _, view := range host.Health().Parts {
-		if view.Name == instance {
-			return view
-		}
-	}
-	return component.View{Name: instance, State: component.Unknown}
 }

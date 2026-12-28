@@ -1,6 +1,6 @@
 # Step 1: results
 
-**Yes, for the demo.** The workbench knows nothing about notes. Three panels in Go and one extension in Lua bring everything the demo does, through four extension points. None of the conditions for stopping was met. The size is past the first estimate: the workbench has 1,663 lines and the component host 1,448, together **3,111**. Up to about 3,200 was agreed for the corrections from the review.
+**Yes, for the demo.** It runs on Glimmer v0.48.0. The workbench knows nothing about notes. Three panels in Go and one extension in Lua bring everything the demo does, through four extension points. None of the conditions for stopping was met. Counting non-test Go, the workbench has 1,663 lines and the small host in `demo/notes/supply/host.go` has 139, together **1,802**. Up to about 3,200 was agreed for the corrections from the review.
 
 The first review found four things to correct, and the demo was tried in a real window on a Mac. The second review passed the corrections and named some small points. All of that is in this version. Nobody has looked at it in a real window yet.
 
@@ -16,12 +16,12 @@ The first review found four things to correct, and the demo was tried in a real 
 | 5 the Lua extension unloaded | `noteslua.TestUnloadTakesTheLuaExtensionOnly` |
 | 6 a failing extension | `TestFailingExtensionIsContained`, `luaext.TestScriptThatFailsIsContained` |
 | 7, 8 embedded and remote, a lost answer | in Glimmer; here `supply`, `cmd/demo`, and `integration` with containers |
-| 9 imports | `TestWorkbenchImportsNoExtension`, `cmd/demo.TestComponentHostImportsNoWindow` |
+| 9 imports | `TestWorkbenchImportsNoExtension`, `cmd/demo.TestHostsImportNoWindow` |
 | 12 a link in another extension's text | `noteslua.TestLinkInAnotherExtensionsText`, `TestLinkKeepsItsTarget` |
 
 ## What does not hold, or only in part
 
-- **A Go extension can still end the program** with a panic in its own `OnPress`. A Lua extension cannot: the workbench makes every call into it, and limits its computing, its memory and how much of its text is drawn.
+- **A Go extension can still end the program** with a panic in its own `OnPress`. A Lua extension cannot: the workbench makes every call into it and holds it to the limits below.
 - **The label of a link shows only in the choices.** In the text a reference stays as it was written. The toolkit copies what it shows, so a shortened label would be copied too.
 - **A Lua panel shows text and links, nothing else.** It has no buttons or fields, and Lua cannot ask for an effect. No proof needs that, but the first product probably will.
 - **Links are left out where the Markdown is unclear**, for example in a paragraph with HTML or in `a**NOTE-1**b`. In about one of 9,000 texts of random marks, a link still showed as its source.
@@ -46,7 +46,9 @@ An extension has a name and a `Start` function that registers everything. It can
 - **A target** is an extension, a panel and a record. The workbench ties it to the loading of that extension, which stands for the instance and its generation.
 - **Slow work** goes into `l.Go`, and its results come back with `l.Update`. In Lua, the product supplies modules that answer at once, and `workbench.changed` hears when they have news.
 
-`demo/notes/noteslua/links.lua` is a complete example in about 65 lines. Each call into Lua has a limit on computing and memory, and Lua has no files or network.
+`demo/notes/noteslua/links.lua` is a complete example in about 65 lines.
+
+A script meets fixed limits. Each call into it may use at most 5,000,000 CPU units and 64 MiB of memory. It has no files, network or processes. A panel build returns at most 1,000 rows, with at most 262,144 bytes of text in one field and in all rows together; a text field such as a panel title, command name, link pattern or row text fails with an error above 262,144 bytes, and a setting title and its text default together hold at most 262,144 bytes. An error message is kept to 1,024 bytes. Going over a limit fails the script with an error, and the rest of the window stays usable.
 
 ## What is missing in the toolkit
 
@@ -55,7 +57,8 @@ An extension has a name and a `Start` function that registers everything. It can
 3. Links and buttons act on what they mean at release. Giving them a key made of their target works around it.
 4. The error boundary does not cover callbacks.
 5. On a Mac, shortcuts work with Cmd but are shown with Ctrl, also in the command palette, and the menu bar has no Edit menu.
-6. A scrolling view does not follow the keyboard. Tab can move to a button below the edge, and the view stays where it is.
+6. Keyboard focus can leave the view: a scrolling view does not follow it. Tab can move to a button below the edge, and the view stays where it is.
+7. A plain scrolling view cannot be scrolled with the keyboard. The wheel and the scroll bar move it, so a long text in a panel cannot be read past its edge without a pointer.
 
 In the Lua runtime, the standard libraries can be loaded together only along with `require`. The workbench loads them one by one instead. A runtime that is no longer used is never freed by itself, so the workbench removes its finalizer.
 
