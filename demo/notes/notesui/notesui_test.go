@@ -339,6 +339,30 @@ func TestUnknownAddClearsTheDraft(t *testing.T) {
 	}
 }
 
+// Saving a text that is longer than the window leaves its field and button in view.
+func TestLongSaveLeavesFieldAndButtonInView(t *testing.T) {
+	m := with("one")
+	w, tt := show(t, m)
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "Text of NOTE-1")
+	tt.Tap("Text of NOTE-1")
+	tt.Type(strings.Repeat("a long note ", 100))
+	long := value(t, tt, "Text of NOTE-1")
+	tt.Tap("Save")
+	wait(tt, "NOTE-1 "+long)
+	field, ok := tt.FindRole(semantics.RoleTextField, "Text of NOTE-1")
+	if !ok {
+		t.Fatal(tt.Dump())
+	}
+	save, ok := tt.FindRole(semantics.RoleButton, "Save")
+	if !ok {
+		t.Fatal(tt.Dump())
+	}
+	if field.Rect.Y < 0 || field.Rect.Y+field.Rect.H > 760 || save.Rect.Y < 0 || save.Rect.Y+save.Rect.H > 760 {
+		t.Fatalf("field at %v, button at %v", field.Rect, save.Rect)
+	}
+}
+
 // A note that is longer than the window leaves its field and the form in reach.
 func TestLongNoteLeavesTheFormInReach(t *testing.T) {
 	m := with(strings.Repeat("a long note ", 400))
