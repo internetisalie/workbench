@@ -17,7 +17,7 @@ import (
 
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
-	"code.internetisalie.net/glimmer/component"
+	"code.internetisalie.net/glimmer/inject/v2/observe"
 )
 
 func main() {
@@ -34,13 +34,13 @@ func main() {
 
 func run(ctx context.Context, address, file string) (err error) {
 	const instance = "Server"
-	host, err := component.Start(ctx, component.NewPlan(supply.InFile(instance, file, "a server keeps its own notes")),
-		component.Options{Name: "notes-server", Log: slog.NewTextHandler(os.Stderr, nil)})
+	host, err := supply.Start(ctx, "notes-server", slog.NewTextHandler(os.Stderr, nil),
+		supply.InFile(instance, file, "a server keeps its own notes"))
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, host.Close(context.WithoutCancel(ctx))) }()
-	if health := supply.Health(host, instance); health.State != component.Ready {
+	if health := supply.Health(host, instance); health.State != observe.Ready {
 		return errors.New(health.Reason)
 	}
 	listener, err := new(net.ListenConfig).Listen(ctx, "tcp", address)

@@ -18,14 +18,14 @@ import (
 	"github.com/internetisalie/workbench/demo/notes/notestest"
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
-	"code.internetisalie.net/glimmer/component"
+	"code.internetisalie.net/glimmer/inject/v2/observe"
 )
 
 const every = 20 * time.Millisecond
 
-func start(t *testing.T, rows ...component.Row) *component.Host {
+func start(t *testing.T, rows ...supply.Row) *supply.Host {
 	t.Helper()
-	host, err := component.Start(t.Context(), component.NewPlan(rows...), component.Options{Name: "test"})
+	host, err := supply.Start(t.Context(), "test", nil, rows...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -57,7 +57,7 @@ func serve(t *testing.T, listen, path string) (address string, stop func()) {
 	return "http://" + listener.Addr().String(), stop
 }
 
-func state(t *testing.T, host *component.Host, instance string, want component.State) {
+func state(t *testing.T, host *supply.Host, instance string, want observe.State) {
 	t.Helper()
 	for end := time.Now().Add(10 * time.Second); ; time.Sleep(5 * time.Millisecond) {
 		view := supply.Health(host, instance)
@@ -73,7 +73,7 @@ func state(t *testing.T, host *component.Host, instance string, want component.S
 // Proof 7. The integration test repeats it with a server in a container.
 func TestBehavior(t *testing.T) {
 	address, _ := serve(t, "127.0.0.1:0", file(t))
-	for name, row := range map[string]component.Row{
+	for name, row := range map[string]supply.Row{
 		"in this process": supply.InFile("Tested", file(t), ""),
 		"from a server":   supply.FromServer("Tested", address, "", every),
 	} {
@@ -81,7 +81,7 @@ func TestBehavior(t *testing.T) {
 			host := start(t, row)
 			service := supply.Of(host, "Tested")
 			notestest.Behavior(t, service)
-			state(t, host, "Tested", component.Ready)
+			state(t, host, "Tested", observe.Ready)
 
 			waiting := make(chan error, 1)
 			go func() {
@@ -112,14 +112,14 @@ func TestLostAnswer(t *testing.T) {
 	address, stop := serve(t, "127.0.0.1:0", path)
 	line := notestest.NewLine(t, address)
 	host := start(t, supply.InFile("Work", file(t), ""), supply.FromServer("Shared", line.URL, "", every))
-	state(t, host, "Shared", component.Ready)
+	state(t, host, "Shared", observe.Ready)
 	notestest.LostAnswer(t, supply.Of(host, "Shared"), line, func() {
-		state(t, host, "Shared", component.Unreachable)
-		state(t, host, "Work", component.Ready)
+		state(t, host, "Shared", observe.Unreachable)
+		state(t, host, "Work", observe.Ready)
 		stop()
 		serve(t, address[len("http://"):], path)
 	})
-	state(t, host, "Shared", component.Ready)
+	state(t, host, "Shared", observe.Ready)
 }
 
 // Changes that happen while the line is cut arrive once it is back.
@@ -191,17 +191,44 @@ func TestNumbersAndNotesSurviveARestart(t *testing.T) {
 	}
 }
 
+// A counter says whether its instance has closed.
+func TestMetricsSayWhenAnInstanceClosed(t *testing.T) {
+	host := start(t, supply.InFile("Work", file(t), ""))
+	if r := supply.Of(host, "Work").Write(t.Context(), notes.Request{Number: "1", Text: "one"}); r.Outcome != notes.Accepted {
+		t.Fatalf("%+v", r)
+	}
+	find := func() observe.Sample {
+		t.Helper()
+		for _, sample := range host.Metrics() {
+			if sample.Container == "Work" && sample.Name == "written" {
+				return sample
+			}
+		}
+		t.Fatalf("no written sample: %+v", host.Metrics())
+		return observe.Sample{}
+	}
+	if sample := find(); sample.Count != 1 || sample.Closed {
+		t.Fatalf("%+v", sample)
+	}
+	if err := host.Stop(t.Context(), "Work"); err != nil {
+		t.Fatal(err)
+	}
+	if sample := find(); sample.Count != 1 || !sample.Closed {
+		t.Fatalf("%+v", sample)
+	}
+}
+
 // A server that answers can be reached, whatever it says.
 func TestServerWithoutItsStore(t *testing.T) {
 	server := start(t, supply.InFile("Server", file(t), ""))
 	served := httptest.NewServer(supply.Handler(supply.Of(server, "Server")))
 	t.Cleanup(served.Close)
 	host := start(t, supply.FromServer("Shared", served.URL, "", every))
-	state(t, host, "Shared", component.Ready)
+	state(t, host, "Shared", observe.Ready)
 	if err := server.Stop(t.Context(), "Server"); err != nil {
 		t.Fatal(err)
 	}
-	state(t, host, "Shared", component.Failed)
+	state(t, host, "Shared", observe.Failed)
 	if _, err := supply.Of(host, "Shared").List(t.Context()); err == nil || errors.Is(err, notes.ErrUnreachable) {
 		t.Fatal(err)
 	}
@@ -223,6 +250,6 @@ func TestUnusableAnswers(t *testing.T) {
 		if r := service.Write(t.Context(), notes.Request{Number: "1", Text: "x"}); r.Outcome != notes.Unknown || r.Reason == "" {
 			t.Errorf("%q: %+v", body, r)
 		}
-		state(t, host, "Shared", component.Failed)
+		state(t, host, "Shared", observe.Failed)
 	}
 }

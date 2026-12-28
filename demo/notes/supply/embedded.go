@@ -16,31 +16,19 @@ import (
 
 	"github.com/internetisalie/workbench/demo/notes"
 
-	"code.internetisalie.net/glimmer/component"
-	"code.internetisalie.net/glimmer/inject"
+	"code.internetisalie.net/glimmer/inject/v2"
+	"code.internetisalie.net/glimmer/inject/v2/observe"
 )
 
-var (
-	// Service is supplied as notes.Notes.
-	Service = component.Service{Name: "notes", Major: 1}
-
-	journalService = component.Service{Name: "store", Major: 1}
-)
-
-// InFile is the table row of an instance that keeps its notes in the file at path.
-func InFile(instance, path, why string) component.Row {
-	return component.Row{
-		Instance: instance,
-		Why:      why,
-		Component: component.Provide("notes in this process", Service, newBook,
-			component.Requires[*journal](journalService)),
-		Parts: []component.Provider{
-			component.Provide("journal file", journalService, func(c inject.Container) (*journal, error) {
-				health, err := inject.Get[*component.Health](c)
-				return &journal{path: path, health: health}, err
-			}),
-		},
-	}
+// InFile is the row of an instance that keeps its notes in the file at path.
+func InFile(instance, path, why string) Row {
+	return Row{Instance: instance, Module: inject.NewModule("notes-file",
+		inject.Provide[*journal](func(health *observe.Health) *journal {
+			return &journal{path: path, health: health}
+		}),
+		inject.Provide[notes.Notes](newBook, inject.Note(cmp.Or(why, "notes in this process"))),
+		inject.Offers[notes.Notes](),
+	)}
 }
 
 // entry is a request that was carried out, with the note it led to. Requests are kept so
@@ -53,7 +41,7 @@ type entry struct {
 // journal is a file with one entry a line. Entries are only ever added.
 type journal struct {
 	path    string
-	health  *component.Health
+	health  *observe.Health
 	file    *os.File
 	entries []entry
 	failed  error
@@ -93,7 +81,12 @@ func (j *journal) Startup() (err error) {
 	return err
 }
 
-func (j *journal) Shutdown() error { return j.file.Close() }
+func (j *journal) Shutdown() error {
+	if j.file == nil {
+		return nil
+	}
+	return j.file.Close()
+}
 
 // add writes an entry. Once that has failed, the end of the file is in doubt and nothing
 // more may be written.
@@ -107,7 +100,7 @@ func (j *journal) add(e entry) error {
 	}
 	if err != nil {
 		j.failed = err
-		j.health.Report(component.Failed, err.Error())
+		j.health.Report(observe.Failed, err.Error())
 		return err
 	}
 	j.entries = append(j.entries, e)
@@ -119,7 +112,7 @@ const maxChanges = 100
 
 // book is notes.Notes on top of a journal. The position is the number of entries.
 type book struct {
-	meter *component.Meter
+	meter *observe.Meter
 
 	mu      sync.Mutex
 	journal *journal
@@ -128,16 +121,17 @@ type book struct {
 	changed chan struct{}  // closed at the next change
 }
 
-func newBook(c inject.Container) (notes.Notes, error) {
-	j, err := component.Use[*journal](c, journalService)
-	if err != nil {
-		return nil, err
-	}
-	b := &book{journal: j, numbers: map[string]int{}, changed: make(chan struct{})}
-	for i := range j.entries {
+func newBook(j *journal, meter *observe.Meter) notes.Notes {
+	return &book{journal: j, meter: meter, numbers: map[string]int{}, changed: make(chan struct{})}
+}
+
+// Startup runs after that of the journal, which has read the file by then. In the
+// constructor it has not.
+func (b *book) Startup() error {
+	for i := range b.journal.entries {
 		b.follow(i)
 	}
-	return b, inject.Bind(c, &b.meter)
+	return nil
 }
 
 // follow brings the list up to date with entry i.

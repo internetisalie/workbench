@@ -17,7 +17,6 @@ import (
 	"github.com/internetisalie/workbench/demo/notes/notestest"
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
-	"code.internetisalie.net/glimmer/component"
 	"github.com/bankai-tensei/gowaku/geom"
 	"github.com/bankai-tensei/gowaku/gowakutest"
 	"github.com/bankai-tensei/gowaku/input"
@@ -27,9 +26,9 @@ import (
 
 const every = 20 * time.Millisecond
 
-func start(t *testing.T, rows ...component.Row) *component.Host {
+func start(t *testing.T, rows ...supply.Row) *supply.Host {
 	t.Helper()
-	host, err := component.Start(t.Context(), component.NewPlan(rows...), component.Options{Name: "demo"})
+	host, err := supply.Start(t.Context(), "demo", nil, rows...)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -41,7 +40,7 @@ func start(t *testing.T, rows ...component.Row) *component.Host {
 	return host
 }
 
-func window(t *testing.T, s settings, options gowakutest.Options) (*component.Host, *gowakutest.Tester) {
+func window(t *testing.T, s settings, options gowakutest.Options) (*supply.Host, *gowakutest.Tester) {
 	t.Helper()
 	host := start(t, s.table()...)
 	w := workbench.New(t.Context(), welcome{})
@@ -67,7 +66,7 @@ func wait(tt *gowakutest.Tester, part string, want bool) {
 	}, 20*time.Second)
 }
 
-func list(t *testing.T, host *component.Host, instance string) notes.List {
+func list(t *testing.T, host *supply.Host, instance string) notes.List {
 	t.Helper()
 	l, err := supply.Of(host, instance).List(t.Context())
 	if err != nil {
@@ -232,7 +231,7 @@ func TestFailedStoreInTheWindow(t *testing.T) {
 	tt.Key(input.Key1, input.ModControl)
 	wait(tt, "Work is failed", true)
 	tt.Tap("Details")
-	wait(tt, "Work/store: failed", true)
+	wait(tt, "supply.journal (module", true)
 	tt.Tap("New note")
 	tt.Type("lost")
 	tt.Tap("Add note")
@@ -300,7 +299,7 @@ func TestLinksInTheWindow(t *testing.T) {
 
 // Proof 9, the half about the component host.
 func TestComponentHostImportsNoWindow(t *testing.T) {
-	out, err := exec.Command("go", "list", "-deps", "code.internetisalie.net/glimmer/component").Output()
+	out, err := exec.Command("go", "list", "-deps", "code.internetisalie.net/glimmer/inject/v2/observe").Output()
 	if err != nil {
 		t.Fatal(err)
 	}

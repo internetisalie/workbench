@@ -14,11 +14,13 @@ import (
 	"time"
 
 	"github.com/internetisalie/workbench"
+	"github.com/internetisalie/workbench/demo/notes"
 	"github.com/internetisalie/workbench/demo/notes/noteslua"
 	"github.com/internetisalie/workbench/demo/notes/notesui"
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
-	"code.internetisalie.net/glimmer/component"
+	"code.internetisalie.net/glimmer/inject/v2"
+	"code.internetisalie.net/glimmer/inject/v2/observe"
 	"github.com/bankai-tensei/gowaku"
 	"github.com/bankai-tensei/gowaku/icons"
 	"github.com/bankai-tensei/gowaku/input"
@@ -41,9 +43,9 @@ const (
 )
 
 // table decides what stands behind each service.
-func (s settings) table() []component.Row {
+func (s settings) table() []supply.Row {
 	const always = "the demo always keeps it in this process"
-	rows := []component.Row{supply.InFile(work, s.work, always), supply.InFile(home, s.home, always)}
+	rows := []supply.Row{supply.InFile(work, s.work, always), supply.InFile(home, s.home, always)}
 	if strings.HasPrefix(s.shared, "http://") || strings.HasPrefix(s.shared, "https://") {
 		return append(rows, supply.FromServer(shared, s.shared, "-shared is an address", s.every))
 	}
@@ -51,7 +53,7 @@ func (s settings) table() []component.Row {
 }
 
 // extensions has one panel for each instance, and what loads the extension in Lua.
-func extensions(w *workbench.Workbench, host *component.Host, s settings) []workbench.Extension {
+func extensions(w *workbench.Workbench, host *supply.Host, s settings) []workbench.Extension {
 	all := []workbench.Extension{scripts(w, host, s)}
 	picture := map[string]*paint.Path{work: icons.Document(), home: icons.Home(), shared: shareIcon()}
 	for i, instance := range []string{work, home, shared} {
@@ -64,7 +66,7 @@ func extensions(w *workbench.Workbench, host *component.Host, s settings) []work
 			Shortcut: interact.Shortcut{Key: input.Key1 + input.KeyCode(i), Modifiers: input.ModControl},
 			Trouble: func() notesui.Trouble {
 				view := supply.Health(host, instance)
-				if view.State == component.Ready {
+				if view.State == observe.Ready {
 					return notesui.Trouble{}
 				}
 				return notesui.Trouble{State: string(view.State), Details: view.Reason}
@@ -75,7 +77,7 @@ func extensions(w *workbench.Workbench, host *component.Host, s settings) []work
 }
 
 // scripts loads the extension in Lua, and has commands to do so again and to unload it.
-func scripts(w *workbench.Workbench, host *component.Host, s settings) workbench.Extension {
+func scripts(w *workbench.Workbench, host *supply.Host, s settings) workbench.Extension {
 	var instances []noteslua.Instance
 	for _, name := range []string{work, home, shared} {
 		instances = append(instances, noteslua.Instance{Name: name, Notes: supply.Of(host, name)})
@@ -121,20 +123,45 @@ func main() {
 	flag.Parse()
 	s.every = 2 * time.Second
 
-	table := component.NewPlan(s.table()...)
 	if *plan {
-		fmt.Print(table)
+		if err := printPlan(s.table()); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		return
 	}
-	if err := run(context.Background(), table, s); err != nil {
+	if err := run(context.Background(), s); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
 }
 
+// printPlan plans the same rows as declared children, which can be planned without
+// starting anything. Children added with NewChild cannot.
+func printPlan(rows []supply.Row) error {
+	o := observe.New(nil)
+	parts := []inject.Placement{o.NewModule()}
+	for _, row := range rows {
+		parts = append(parts, inject.Child(row.Instance, o.NewModule(), row.Module))
+	}
+	app, err := inject.NewContainer("demo", parts...)
+	if err != nil {
+		return errors.Join(err, o.Close(context.Background()))
+	}
+	p := app.Plan(inject.Command{Name: "window", Run: func(context.Context, struct {
+		Work   *inject.Handle[notes.Notes] `inject:"Work"`
+		Home   *inject.Handle[notes.Notes] `inject:"Home"`
+		Shared *inject.Handle[notes.Notes] `inject:"Shared"`
+	}) error {
+		return nil
+	}})
+	fmt.Print(p)
+	return errors.Join(p.Err(), o.Close(context.Background()))
+}
+
 // run shows the window until it is closed.
-func run(ctx context.Context, table *component.Plan, s settings) (err error) {
-	host, err := component.Start(ctx, table, component.Options{Name: "demo", Log: slog.NewTextHandler(os.Stderr, nil)})
+func run(ctx context.Context, s settings) (err error) {
+	host, err := supply.Start(ctx, "demo", slog.NewTextHandler(os.Stderr, nil), s.table()...)
 	if err != nil {
 		return err
 	}

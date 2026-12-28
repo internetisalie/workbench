@@ -1,6 +1,6 @@
 # Step 1: for Glimmer
 
-What the component host adds to Glimmer, and what a change there would look like. This repository is public, so the page describes behavior only. The code and the exact places are in the draft pull request in Glimmer.
+What the component host adds to Glimmer, and what the demo uses from Glimmer v0.48.0. This repository is public, so the page describes behavior only. The demo uses the public `inject/v2` and `observe` packages through `demo/notes/supply`.
 
 ## What it adds
 
@@ -21,12 +21,12 @@ It knows nothing of windows or extensions, and a test in this repository checks 
 The demo's table, from `cmd/demo/main.go`:
 
 ```go
-rows := []component.Row{
+rows := []supply.Row{
 	supply.InFile("Work", s.work, "the demo always keeps it in this process"),
 	supply.InFile("Home", s.home, "the demo always keeps it in this process"),
 	supply.FromServer("Shared", s.shared, "-shared is an address", s.every),
 }
-host, err := component.Start(ctx, component.NewPlan(rows...), component.Options{Name: "demo"})
+host, err := supply.Start(ctx, "demo", slog.NewTextHandler(os.Stderr, nil), rows...)
 ```
 
 `go run ./cmd/demo -plan` prints the plan and starts nothing. "Work" and "Home" have the same service names and never meet. "Shared" is a server elsewhere, and no extension can tell the difference. Glimmer has a smaller example of its own, with a command-line program.

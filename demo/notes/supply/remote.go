@@ -2,6 +2,7 @@ package supply
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,8 +16,8 @@ import (
 
 	"github.com/internetisalie/workbench/demo/notes"
 
-	"code.internetisalie.net/glimmer/component"
-	"code.internetisalie.net/glimmer/inject"
+	"code.internetisalie.net/glimmer/inject/v2"
+	"code.internetisalie.net/glimmer/inject/v2/observe"
 )
 
 const (
@@ -72,25 +73,20 @@ func answer(w http.ResponseWriter, value any, err error) {
 	}
 }
 
-// FromServer is the table row of an instance whose notes are on the server at address, an
+// FromServer is the row of an instance whose notes are on the server at address, an
 // http or https URL. The client looks for the server at least once every interval.
-func FromServer(instance, address, why string, every time.Duration) component.Row {
-	return component.Row{
-		Instance: instance,
-		Why:      why,
-		Component: component.Provide("notes from a server", Service, func(c inject.Container) (notes.Notes, error) {
-			health, err := inject.Get[*component.Health](c)
-			if err != nil {
-				return nil, err
-			}
+func FromServer(instance, address, why string, every time.Duration) Row {
+	return Row{Instance: instance, Module: inject.NewModule("notes-server",
+		inject.Provide[notes.Notes](func(ctx context.Context, health *observe.Health) notes.Notes {
 			connection := health.Part("connection", false)
 			connection.Expect(3*every + answerTime)
 			return &client{
-				address: address, every: every, ctx: inject.Context(c), connection: connection,
+				address: address, every: every, ctx: ctx, connection: connection,
 				http: &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}},
-			}, nil
-		}),
-	}
+			}
+		}, inject.Note(cmp.Or(why, "notes from a server"))),
+		inject.Offers[notes.Notes](),
+	)}
 }
 
 // client is notes.Notes by way of a server.
@@ -98,7 +94,7 @@ type client struct {
 	address    string
 	every      time.Duration
 	ctx        context.Context
-	connection *component.Health
+	connection *observe.Health
 	http       *http.Client
 	watch      sync.WaitGroup
 }
@@ -181,13 +177,13 @@ func (c *client) ask(ctx context.Context, wait time.Duration, method, path strin
 	}
 	switch {
 	case err == nil || errors.Is(err, notes.ErrTooOld):
-		c.connection.Report(component.Ready, "")
+		c.connection.Report(observe.Ready, "")
 		return err
 	case errors.Is(err, errAnswer): // it can be reached
-		c.connection.Report(component.Failed, err.Error())
+		c.connection.Report(observe.Failed, err.Error())
 		return err
 	case ctx.Err() == nil: // otherwise the caller gave up, which says nothing about the server
-		c.connection.Report(component.Unreachable, err.Error())
+		c.connection.Report(observe.Unreachable, err.Error())
 	}
 	return fmt.Errorf("%w: %w", notes.ErrUnreachable, err)
 }

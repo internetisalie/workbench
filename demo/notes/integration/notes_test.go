@@ -19,7 +19,7 @@ import (
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
 	"code.internetisalie.net/containers"
-	"code.internetisalie.net/glimmer/component"
+	"code.internetisalie.net/glimmer/inject/v2/observe"
 )
 
 const every = 50 * time.Millisecond
@@ -73,12 +73,12 @@ func TestServerInContainer(t *testing.T) {
 	server := startServer(t)
 	address := "http://" + server.HostPort()
 	line := notestest.NewLine(t, address)
-	host, err := component.Start(t.Context(), component.NewPlan(
+	host, err := supply.Start(t.Context(), "test", nil,
 		supply.FromServer("Direct", address, "", every),
 		supply.FromServer("Shared", line.URL, "", every),
 		supply.InFile("Work", filepath.Join(t.TempDir(), "work"), ""),
 		supply.InFile("Home", filepath.Join(t.TempDir(), "home"), ""),
-	), component.Options{Name: "test"})
+	)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,7 +94,7 @@ func TestServerInContainer(t *testing.T) {
 				t.Fatalf("the server moved from %s to %s", address, now)
 			}
 			for _, instance := range []string{"Work", "Home"} {
-				if view := supply.Health(host, instance); view.State != component.Ready {
+				if view := supply.Health(host, instance); view.State != observe.Ready {
 					t.Errorf("%s: %+v", instance, view)
 				}
 			}
