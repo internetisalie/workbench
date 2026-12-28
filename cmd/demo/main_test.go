@@ -297,16 +297,21 @@ func TestLinksInTheWindow(t *testing.T) {
 	wait(tt, noteslua.Name, false)
 }
 
-// Proof 9, the half about the component host.
-func TestComponentHostImportsNoWindow(t *testing.T) {
-	out, err := exec.Command("go", "list", "-deps", "code.internetisalie.net/glimmer/inject/v2/observe").Output()
+// Proof 9, the half about the hosts: neither Glimmer's host packages nor the demo's
+// supply import the window or Lua.
+func TestHostsImportNoWindow(t *testing.T) {
+	out, err := exec.Command("go", "list", "-deps",
+		"code.internetisalie.net/glimmer/inject/v2",
+		"code.internetisalie.net/glimmer/inject/v2/observe",
+		"github.com/internetisalie/workbench/demo/notes/supply",
+	).Output()
 	if err != nil {
 		t.Fatal(err)
 	}
 	for path := range strings.FieldsSeq(string(out)) {
-		for _, part := range []string{"gowaku", "golua", "workbench"} {
+		for _, part := range []string{"gowaku", "golua"} {
 			if strings.Contains(path, part) {
-				t.Errorf("the component host imports %s", path)
+				t.Errorf("a host imports %s", path)
 			}
 		}
 	}
