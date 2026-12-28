@@ -29,6 +29,9 @@ type Host struct {
 	rows     map[string]Row
 	children map[string]*inject.Container
 	handles  map[string]*inject.Handle[notes.Notes]
+
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // Start runs the rows. A row that fails to start does not fail Start.
@@ -76,19 +79,11 @@ func (h *Host) add(ctx context.Context, instance string) error {
 	}
 	child, err := h.app.NewChild(ctx, instance, h.o.NewModule(), row.Module)
 	if err != nil {
-		h.mu.Lock()
-		delete(h.children, instance)
-		delete(h.handles, instance)
-		h.mu.Unlock()
 		return err
 	}
 	handle, err := inject.Open[notes.Notes](child)
 	if err != nil {
 		_ = child.Close(ctx)
-		h.mu.Lock()
-		delete(h.children, instance)
-		delete(h.handles, instance)
-		h.mu.Unlock()
 		return err
 	}
 	h.mu.Lock()
@@ -123,8 +118,11 @@ func (h *Host) Restart(ctx context.Context, instance string) error {
 
 // Close closes everything, the containers first and then the observer.
 func (h *Host) Close(ctx context.Context) error {
-	err := h.app.Close(ctx)
-	return errors.Join(err, h.o.Close(ctx))
+	h.closeOnce.Do(func() {
+		err := h.app.Close(ctx)
+		h.closeErr = errors.Join(err, <-h.done, h.o.Close(ctx))
+	})
+	return h.closeErr
 }
 
 // Metrics returns the numbers, those of closed instances included.

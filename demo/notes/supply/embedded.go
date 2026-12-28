@@ -50,12 +50,15 @@ type journal struct {
 // Startup reads the file. An entry was acknowledged only after its line was complete, so
 // an incomplete last line is dropped.
 func (j *journal) Startup() (err error) {
-	if j.file, err = os.OpenFile(j.path, os.O_CREATE|os.O_RDWR, 0o600); err != nil {
+	file, err := os.OpenFile(j.path, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
 		return err
 	}
+	j.file = file
 	defer func() {
 		if err != nil {
 			err = errors.Join(err, j.file.Close())
+			j.file = nil
 		}
 	}()
 	var end int64

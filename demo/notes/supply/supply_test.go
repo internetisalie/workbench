@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -188,6 +190,65 @@ func TestNumbersAndNotesSurviveARestart(t *testing.T) {
 	list, err := supply.Of(host, "Work").List(t.Context())
 	if err != nil || !slices.Equal(list.Notes, []notes.Note{{ID: "NOTE-1", Text: "kept"}, {ID: "NOTE-2", Text: "next"}}) {
 		t.Fatalf("%+v, %v", list, err)
+	}
+}
+
+func TestConcurrentRestartsKeepTheRunningInstance(t *testing.T) {
+	host := start(t, supply.InFile("Work", file(t), ""))
+	var restarts sync.WaitGroup
+	for range 2 {
+		restarts.Go(func() { _ = host.Restart(t.Context(), "Work") })
+	}
+	restarts.Wait()
+	if _, err := supply.Of(host, "Work").List(t.Context()); err != nil {
+		t.Fatalf("the running instance is gone: %v", err)
+	}
+	state(t, host, "Work", observe.Ready)
+}
+
+func TestHealthAfterRestartShowsTheNewInstance(t *testing.T) {
+	host := start(t, supply.InFile("Work", file(t), ""))
+	state(t, host, "Work", observe.Ready)
+	before := supply.Health(host, "Work")
+	if err := host.Restart(t.Context(), "Work"); err != nil {
+		t.Fatal(err)
+	}
+	state(t, host, "Work", observe.Ready)
+	after := supply.Health(host, "Work")
+	if after.Number == before.Number || after.State != observe.Ready {
+		t.Fatalf("before %+v, after %+v", before, after)
+	}
+}
+
+func TestFailedInstanceCanBeRestarted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "later", "notes")
+	host := start(t, supply.InFile("Work", path, ""))
+	state(t, host, "Work", observe.Failed)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := host.Restart(t.Context(), "Work"); err != nil {
+		t.Fatal(err)
+	}
+	state(t, host, "Work", observe.Ready)
+	if r := supply.Of(host, "Work").Write(t.Context(), notes.Request{Number: "1", Text: "one"}); r.Outcome != notes.Accepted {
+		t.Fatalf("%+v", r)
+	}
+}
+
+func TestDamagedFileFailsOnce(t *testing.T) {
+	path := file(t)
+	if err := os.WriteFile(path, []byte("{\"request\":\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	host := start(t, supply.InFile("Work", path, ""))
+	state(t, host, "Work", observe.Failed)
+	reason := supply.Health(host, "Work").Reason
+	if !strings.Contains(reason, path) || !strings.Contains(reason, "line 1") {
+		t.Fatalf("reason: %s", reason)
+	}
+	if strings.Contains(reason, "file already closed") || strings.Count(reason, "line 1") != 1 {
+		t.Fatalf("reason: %s", reason)
 	}
 }
 
