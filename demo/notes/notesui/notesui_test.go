@@ -363,6 +363,44 @@ func TestLongSaveLeavesFieldAndButtonInView(t *testing.T) {
 	}
 }
 
+// Another long note starts at its top in the editor, not where the first one was scrolled.
+func TestAnotherLongNoteStartsAtItsTop(t *testing.T) {
+	one := "one starts here " + strings.Repeat("a long note ", 400)
+	two := "two starts here " + strings.Repeat("b long note ", 400)
+	m := with(one, two)
+	w, tt := show(t, m)
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "Text of NOTE-1")
+	top := func(prefix string) float32 {
+		t.Helper()
+		var x, y float32 = -1, -1
+		for _, n := range tt.FindAllFunc(func(n *gowakutest.Node) bool {
+			return n.Role == semantics.RoleText && strings.HasPrefix(n.Label, prefix)
+		}) {
+			if x < 0 || n.Rect.X < x {
+				x, y = n.Rect.X, n.Rect.Y
+			}
+		}
+		if x < 0 {
+			t.Fatal(tt.Dump())
+		}
+		return y
+	}
+	start := top("one starts here")
+	field, _ := tt.FindRole(semantics.RoleTextField, "Text of NOTE-1")
+	point := field.Rect.Center()
+	point.Y = field.Rect.Y - 100
+	tt.ScrollAt(point, 0, -500, 0)
+	if y := top("one starts here"); y >= start {
+		t.Fatalf("the text did not scroll: %v, was %v", y, start)
+	}
+	open(t, w, tt, "NOTE-2")
+	wait(tt, "Text of NOTE-2")
+	if y := top("two starts here"); y != start {
+		t.Fatalf("NOTE-2 starts at %v, want %v", y, start)
+	}
+}
+
 // A note that is longer than the window leaves its field and the form in reach.
 func TestLongNoteLeavesTheFormInReach(t *testing.T) {
 	m := with(strings.Repeat("a long note ", 400))

@@ -165,7 +165,7 @@ func (s *viewState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	// A long list scrolls by itself, so that what is below it stays near.
 	children = append(children, basic.ConstrainedBox{MinHeight: 120, MaxHeight: max(120, basic.WindowSizeOf(ctx).H/3), Child: s.list(ctx)})
 	if s.Widget().record != "" {
-		children = append(children, s.editor(ctx))
+		children = append(children, gowaku.Keyed(s.Widget().record, s.editor(ctx)))
 	}
 	children = append(children,
 		field.Input{Label: "New note", Value: s.draft, OnChange: func(v string) { s.SetState(func() { s.draft = v }) }},
@@ -247,7 +247,7 @@ func (s *viewState) editor(ctx gowaku.BuildContext) gowaku.Widget {
 	return basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Spacing: theme.Space8, Children: []gowaku.Widget{
 		// A long text scrolls by itself, so that the field and its button stay in reach.
 		basic.ConstrainedBox{MaxHeight: max(120, basic.WindowSizeOf(ctx).H/4), Child: basic.Scroll{Fit: true, Child: x.load.Prose(x.Instance, note.Text)}},
-		gowaku.Keyed(id, field.Input{Label: "Text of " + id, Value: text, OnChange: func(v string) { s.SetState(func() { s.edit = &edit{text: v} }) }}),
+		field.Input{Label: "Text of " + id, Value: text, OnChange: func(v string) { s.SetState(func() { s.edit = &edit{text: v} }) }},
 		basic.HStack(x.panel.Button("Save", control.ButtonNormal, x.write(id, text, s.saved(text, note.Text)))),
 	}}
 }
