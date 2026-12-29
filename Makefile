@@ -38,9 +38,9 @@ check-public: clean-unit
 test-unit-report: clean-unit
 test-integration-report: clean-integration
 ifneq ($(MAKECMDGOALS),check-public)
-check vet lint build deps test-unit-report test-integration-report: glimmer
+check vet build deps test-unit-report test-integration-report: glimmer
 endif
-check check-public: fmt-check vet lint build deps test-unit-report
+check check-public: fmt-check lint build deps test-unit-report
 check: test-integration-report
 
 clean-unit:
@@ -72,7 +72,7 @@ ifneq ($(MAKECMDGOALS),check-public)
 	$(NOTES) go vet -tags=integration ./...
 endif
 
-lint:
+lint: vet
 	$(TOOL) golangci-lint run $(LINT_CONFIG) $(PKGS)
 ifneq ($(MAKECMDGOALS),check-public)
 	$(NOTES) golangci-lint run $(LINT_CONFIG) --build-tags=integration ./...

@@ -35,7 +35,8 @@ versions. Use the full prerequisites for individual steps other than formatting.
 | Target | Check |
 | --- | --- |
 | `fmt-check` | Check Go formatting. Use `make fmt` to apply the changes. |
-| `vet`, `lint` | Run Go vet and golangci-lint. The direct import rules live in `.golangci.yml`. |
+| `vet` | Run Go vet alone. |
+| `lint` | Run `vet` first, then golangci-lint. The direct import rules live in `.golangci.yml`. |
 | `build` | Compile with CGO disabled. |
 | `deps` | Run govulncheck including test imports. Full checks also verify the module caches. |
 | `test-unit` | Run the main module's uncached race tests, including headless window tests. |
