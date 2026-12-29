@@ -12,6 +12,7 @@ override INTEGRATION := demo/notes/integration
 override NOTES := mise -C $(INTEGRATION) exec --
 override fail = { echo "$@: $(1)" >&2; exit 1; }
 override setup := review mise.toml and run mise trust then mise install --locked
+override go_setup := for cgo install a C compiler and toolchain on PATH or correct CC; set CGO_ENABLED=1 for race tests; for pinned tools $(setup)
 
 .PHONY: check check-public tools glimmer discover fmt fmt-check vet lint build deps clean-unit clean-integration
 .PHONY: test test-unit test-integration test-unit-report test-integration-report
@@ -77,24 +78,24 @@ fmt-check:
 	$(TOOL) golangci-lint fmt $(LINT_CONFIG) --diff || $(call fail,run make fmt for diffs; for setup errors check .golangci.yml and $(setup))
 
 vet:
-	$(TOOL) go vet $(PKGS) || $(call fail,fix the reported Go errors; for tool errors $(setup))
+	$(TOOL) go vet $(PKGS) || $(call fail,fix the reported Go errors; $(go_setup))
 ifneq ($(MAKECMDGOALS),check-public)
-	$(NOTES) go vet -tags=integration ./... || $(call fail,fix the tagged integration errors and check module access)
+	$(NOTES) go vet -tags=integration ./... || $(call fail,fix the tagged integration errors and check module access; $(go_setup))
 endif
 
 lint: vet
-	$(TOOL) golangci-lint run $(LINT_CONFIG) $(PKGS) || $(call fail,fix the reported findings; for tool errors $(setup))
+	$(TOOL) golangci-lint run $(LINT_CONFIG) $(PKGS) || $(call fail,fix the reported findings; $(go_setup))
 ifneq ($(MAKECMDGOALS),check-public)
-	$(NOTES) golangci-lint run $(LINT_CONFIG) --build-tags=integration ./... || $(call fail,fix the tagged integration findings; for tool errors $(setup))
+	$(NOTES) golangci-lint run $(LINT_CONFIG) --build-tags=integration ./... || $(call fail,fix the tagged integration findings; $(go_setup))
 endif
 
 build:
-	CGO_ENABLED=0 $(TOOL) go build $(PKGS) || $(call fail,fix the CGO-disabled build errors; for tool errors $(setup))
+	CGO_ENABLED=0 $(TOOL) go build $(PKGS) || $(call fail,fix the CGO-disabled build errors; for pinned tools $(setup))
 
 deps:
-	$(TOOL) govulncheck -test $(PKGS) || $(call fail,check database access and update affected dependencies; for tool errors $(setup))
+	$(TOOL) govulncheck -test $(PKGS) || $(call fail,check database access and update affected dependencies; $(go_setup))
 ifneq ($(MAKECMDGOALS),check-public)
-	$(NOTES) govulncheck -test -tags=integration ./... || $(call fail,check database access and update affected integration dependencies; for tool errors $(setup))
+	$(NOTES) govulncheck -test -tags=integration ./... || $(call fail,check database access and update affected integration dependencies; $(go_setup))
 	$(TOOL) go mod verify || $(call fail,restore verified root dependencies and rerun make deps)
 	$(NOTES) go mod verify || $(call fail,restore verified integration dependencies and rerun make deps)
 endif
@@ -103,21 +104,25 @@ test: test-unit test-integration
 test-unit: test-unit-report
 test-integration: test-integration-report
 
-# The CTRF reporter also exits nonzero after writing a failed test result.
+# gotestsum owns the verdict. CTRF exits 1 even for a failure recovered on retry.
 define report
 	mkdir -p "$(REPORTS)" || $(call fail,check mkdir on PATH and make $(REPORTS) writable)
 	status=0; $(2) gotestsum --format testname --jsonfile "$(REPORTS)/$(1).json" $(3) || { \
-		status=$$?; echo "$@: fix the reported $(1) test errors; for tool errors $(setup)" >&2; }; \
-	$(TOOL) go-ctrf-json-reporter -quiet -output "$(REPORTS)/$(1).ctrf.json" < "$(REPORTS)/$(1).json" || { \
-		test "$$status" -ne 0 && test -s "$(REPORTS)/$(1).ctrf.json" || \
-			$(call fail,CTRF conversion failed; check $(REPORTS)/$(1).json and output permissions; $(setup)); }; \
+		status=$$?; echo "$@: fix the reported $(1) test errors; $(go_setup)" >&2; }; \
+	ctrf="$(REPORTS)/$(1).ctrf.json"; conversion=0; \
+	$(TOOL) go-ctrf-json-reporter -quiet -output "$$ctrf" < "$(REPORTS)/$(1).json" || conversion=$$?; \
+	command -v jq >/dev/null || $(call fail,install jq on PATH to check $(1) results); \
+	if test "$$conversion" -ne 0; then \
+		test "$$conversion" -eq 1 && jq -e --argjson status "$$status" \
+			'.results.summary | . and ($$status != 0 or (.failed == 0 and .flaky > 0))' "$$ctrf" >/dev/null || \
+			$(call fail,CTRF conversion failed; check $(REPORTS)/$(1).json and output permissions; $(setup)); \
+	fi; \
 	exit $$status
 endef
 
 define check-results
-	@command -v jq >/dev/null || $(call fail,install jq on PATH to check $(1) results)
 	@problem=$$(jq -ers 'def name: .Package + "/" + .Test; \
-		if length == 0 or any(.[]; (.Action | type) != "string" or (.Package | type) != "string" or \
+		if any(.[]; (.Action | type) != "string" or (.Package | type) != "string" or \
 			(.Test != null and (.Test | type) != "string")) then error("invalid Go test events") else . end | \
 		[.[] | select(.Test and .Action == "skip") | name] as $$skipped | \
 		($$ARGS.positional - [.[] | select(.Test and .Action == "pass") | name]) as $$missing | \
