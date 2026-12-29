@@ -23,14 +23,34 @@ import (
 	"code.internetisalie.net/glimmer/inject/v2/observe"
 )
 
-const every = 50 * time.Millisecond
+const (
+	every        = 50 * time.Millisecond
+	readyTimeout = 2 * time.Second
+	readyURL     = "http://%s/notes"
+
+	sourceRoot    = "../../.."
+	serverPackage = "./cmd/notes-server"
+	serverBinary  = "server"
+	serverBuild   = "CGO_ENABLED=0"
+	programDir    = "/program"
+	entrypoint    = programDir + "/" + serverBinary
+
+	containerName = "workbench-notes"
+	image         = "alpine"
+	imageTag      = "3.22"
+	serverPort    = "7070"
+	listenArg     = "-listen=0.0.0.0:" + serverPort
+	journalArg    = "-file=/tmp/notes"
+	memoryBytes   = 256 << 20
+	cpus          = 1
+)
 
 func startServer(t *testing.T) *containers.Resource {
 	t.Helper()
 	dir := t.TempDir()
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", filepath.Join(dir, "server"), "./cmd/notes-server")
-	build.Dir = "../../.."
-	build.Env = append(os.Environ(), "CGO_ENABLED=0")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", filepath.Join(dir, serverBinary), serverPackage)
+	build.Dir = sourceRoot
+	build.Env = append(os.Environ(), serverBuild)
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -45,12 +65,16 @@ func startServer(t *testing.T) *containers.Resource {
 func launchServer(t *testing.T, program *containers.Volume) *containers.Resource {
 	t.Helper()
 	server, err := containers.StartContainerContext(t.Context(), containers.ContainerConfig{
-		Name: "workbench-notes", Repository: "alpine", Tag: "3.22", Port: "7070", Ephemeral: true,
+		Name:       containerName,
+		Repository: image,
+		Tag:        imageTag,
+		Port:       serverPort,
+		Ephemeral:  true,
 		User:       fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
-		Entrypoint: []string{"/program/server"},
-		Cmd:        []string{"-listen=0.0.0.0:7070", "-file=/tmp/notes"},
-		Volumes:    []containers.VolumeMount{{Volume: program, Target: "/program", ReadOnly: true}},
-		Limits:     containers.Limits{MemoryBytes: 256 << 20, CPUs: 1},
+		Entrypoint: []string{entrypoint},
+		Cmd:        []string{listenArg, journalArg},
+		Volumes:    []containers.VolumeMount{{Volume: program, Target: programDir, ReadOnly: true}},
+		Limits:     containers.Limits{MemoryBytes: memoryBytes, CPUs: cpus},
 		Ready:      func(address string) error { return ready(t.Context(), address) },
 	})
 	if err != nil {
@@ -61,12 +85,11 @@ func launchServer(t *testing.T, program *containers.Volume) *containers.Resource
 }
 
 func ready(ctx context.Context, address string) error {
-	const timeout = 2 * time.Second
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/notes", nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf(readyURL, address), nil)
 	if err != nil {
 		return fmt.Errorf("prepare readiness probe: %w", err)
 	}
-	client := http.Client{Timeout: timeout}
+	client := http.Client{Timeout: readyTimeout}
 	response, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("probe notes server: %w", err)
