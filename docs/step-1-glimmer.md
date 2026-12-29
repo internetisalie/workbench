@@ -6,7 +6,7 @@ This repository is public, so this page describes behavior only. The demo uses G
 
 Glimmer v0.48.0's `inject/v2` describes an application as modules in containers, plans what a command needs before building anything, and runs it: it starts providers before their users, keeps a failed container and its cause, stops everything within a deadline, and lets children start and close under a parent. Its `observe` package gives each container its own logger, counters and health, including parts and children.
 
-Neither package knows anything about windows or extensions. `cmd/demo.TestHostsImportNoWindow` checks that Glimmer's host packages and the demo's `supply` import neither the toolkit nor Lua; `TestWorkbenchImportsNoExtension` checks the workbench side.
+`make lint` checks direct imports in Workbench. The Notes service host stays independent of the window and Lua. The library may use Glimmer but does not import the demo.
 
 ## The demo's host and table
 

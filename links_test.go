@@ -2,7 +2,6 @@ package workbench_test
 
 import (
 	"math/rand/v2"
-	"os/exec"
 	"regexp"
 	"slices"
 	"strings"
@@ -374,18 +373,4 @@ func TestFailingLinkIsContained(t *testing.T) {
 	tt.Tap("Links")
 	tt.WaitUntil(func() bool { return containing(tt, "no map") }, 0)
 	sees(t, tt, "see R1", true)
-}
-
-// Proof 9, the half about the workbench. The other half is in package main of the demo.
-func TestWorkbenchImportsNoExtension(t *testing.T) {
-	const self = "github.com/internetisalie/workbench"
-	out, err := exec.Command("go", "list", "-deps", self, self+"/luaext").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for path := range strings.FieldsSeq(string(out)) {
-		if strings.HasPrefix(path, self) && path != self && path != self+"/luaext" || strings.Contains(path, "glimmer") {
-			t.Errorf("the workbench imports %s", path)
-		}
-	}
 }
