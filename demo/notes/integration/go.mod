@@ -11,7 +11,7 @@ replace (
 
 require (
 	code.internetisalie.net/containers v0.10.0
-	code.internetisalie.net/glimmer v0.0.0
+	code.internetisalie.net/glimmer v0.48.0
 	github.com/internetisalie/workbench v0.0.0
 )
 

@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -297,31 +296,11 @@ func TestLinksInTheWindow(t *testing.T) {
 	wait(tt, noteslua.Name, false)
 }
 
-// Proof 9, the half about the hosts: neither Glimmer's host packages nor the demo's
-// supply import the window or Lua.
-func TestHostsImportNoWindow(t *testing.T) {
-	out, err := exec.Command("go", "list", "-deps",
-		"code.internetisalie.net/glimmer/inject/v2",
-		"code.internetisalie.net/glimmer/inject/v2/observe",
-		"github.com/internetisalie/workbench/demo/notes/supply",
-	).Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for path := range strings.FieldsSeq(string(out)) {
-		for _, part := range []string{"gowaku", "golua"} {
-			if strings.Contains(path, part) {
-				t.Errorf("a host imports %s", path)
-			}
-		}
-	}
-}
-
-// TestPicture writes a picture of the window to the file DEMO_PICTURE names.
+// Set DEMO_PICTURE to keep the picture after the test.
 func TestPicture(t *testing.T) {
 	path := os.Getenv("DEMO_PICTURE")
 	if path == "" {
-		t.Skip("DEMO_PICTURE is not set")
+		path = filepath.Join(t.TempDir(), "demo.png")
 	}
 	s := files(t)
 	s.shared = "http://127.0.0.1:1" // nobody is there

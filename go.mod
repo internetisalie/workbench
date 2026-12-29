@@ -9,7 +9,7 @@ replace (
 )
 
 require (
-	code.internetisalie.net/glimmer v0.0.0
+	code.internetisalie.net/glimmer v0.48.0
 	github.com/bankai-tensei/gowaku v0.3.0
 	github.com/bankai-tensei/gowaku/markdown v0.3.0
 	github.com/internetisalie/golua v0.5.0-internetisalie.7

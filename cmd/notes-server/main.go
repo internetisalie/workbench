@@ -25,8 +25,9 @@ func main() {
 	file := flag.String("file", "shared.notes", "file that keeps the notes")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	if err := run(ctx, *address, *file); err != nil {
+	err := run(ctx, *address, *file)
+	stop()
+	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

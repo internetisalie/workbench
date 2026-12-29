@@ -2,12 +2,13 @@
 
 // Package integration repeats proofs 7 and 8 with the notes server in a container. It is a
 // module of its own, which keeps the container library out of the workbench's go.mod.
-// Run it here: go test -tags integration ./...
+// Run it from the repository root with make test-integration.
 package integration
 
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/exec"
@@ -27,7 +28,7 @@ const every = 50 * time.Millisecond
 func startServer(t *testing.T) *containers.Resource {
 	t.Helper()
 	dir := t.TempDir()
-	build := exec.Command("go", "build", "-o", filepath.Join(dir, "server"), "./cmd/notes-server")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", filepath.Join(dir, "server"), "./cmd/notes-server")
 	build.Dir = "../../.."
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
 	if out, err := build.CombinedOutput(); err != nil {
@@ -38,29 +39,43 @@ func startServer(t *testing.T) *containers.Resource {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { purge(t, program.Purge) })
+	return launchServer(t, program)
+}
+
+func launchServer(t *testing.T, program *containers.Volume) *containers.Resource {
+	t.Helper()
 	server, err := containers.StartContainerContext(t.Context(), containers.ContainerConfig{
 		Name: "workbench-notes", Repository: "alpine", Tag: "3.22", Port: "7070", Ephemeral: true,
+		User:       fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		Entrypoint: []string{"/program/server"},
-		Cmd:        []string{"-listen=0.0.0.0:7070", "-file=/notes"},
+		Cmd:        []string{"-listen=0.0.0.0:7070", "-file=/tmp/notes"},
 		Volumes:    []containers.VolumeMount{{Volume: program, Target: "/program", ReadOnly: true}},
 		Limits:     containers.Limits{MemoryBytes: 256 << 20, CPUs: 1},
-		Ready: func(address string) error {
-			response, err := http.Get("http://" + address + "/notes")
-			if err != nil {
-				return err
-			}
-			defer response.Body.Close()
-			if response.StatusCode != http.StatusOK {
-				return errors.New(response.Status)
-			}
-			return nil
-		},
+		Ready:      func(address string) error { return ready(t.Context(), address) },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { purge(t, server.Purge) })
 	return server
+}
+
+func ready(ctx context.Context, address string) error {
+	const timeout = 2 * time.Second
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/notes", nil)
+	if err != nil {
+		return fmt.Errorf("prepare readiness probe: %w", err)
+	}
+	client := http.Client{Timeout: timeout}
+	response, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("probe notes server: %w", err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	if response.StatusCode != http.StatusOK {
+		return errors.New(response.Status)
+	}
+	return nil
 }
 
 func purge(t *testing.T, fn func() error) {

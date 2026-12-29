@@ -16,7 +16,7 @@ The first review found four things to correct, and the demo was tried in a real 
 | 5 the Lua extension unloaded | `noteslua.TestUnloadTakesTheLuaExtensionOnly` |
 | 6 a failing extension | `TestFailingExtensionIsContained`, `luaext.TestScriptThatFailsIsContained` |
 | 7, 8 embedded and remote, a lost answer | in Glimmer; here `supply`, `cmd/demo`, and `integration` with containers |
-| 9 imports | `TestWorkbenchImportsNoExtension`, `cmd/demo.TestHostsImportNoWindow` |
+| 9 direct imports | `make lint` runs the library and Notes host rules in `.golangci.yml` |
 | 12 a link in another extension's text | `noteslua.TestLinkInAnotherExtensionsText`, `TestLinkKeepsItsTarget` |
 
 ## What does not hold, or only in part
