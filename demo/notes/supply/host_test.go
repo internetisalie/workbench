@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/internetisalie/workbench/demo/notes"
@@ -603,10 +605,9 @@ func assertZeroLockAliasFailure(t *testing.T, tc zeroLockCase) {
 	if host != nil || !errors.Is(err, ErrFileConflict) {
 		t.Fatalf("startHost alias = (%v, %v), want nil + %v", host, err, ErrFileConflict)
 	}
-	for _, want := range tc.wantRows {
-		if !strings.Contains(err.Error(), want) {
-			t.Fatalf("conflict error %q must name %q", err.Error(), want)
-		}
+	wantPrefix := fmt.Sprintf("instances %q and %q use the same journal file (", tc.wantRows[0], tc.wantRows[1])
+	if !strings.HasPrefix(err.Error(), wantPrefix) {
+		t.Fatalf("conflict error %q must start with %q", err.Error(), wantPrefix)
 	}
 	if got := lockCalls.Load(); got != 0 {
 		t.Fatalf("lockFn called %d times on aliased batch, want 0", got)
@@ -721,8 +722,9 @@ func assertRestartAliasSkipsLock(t *testing.T, host *Host, target restartAliasTa
 	linkRestartAlias(t, restartLinkSpec{target: target.homePath, dst: target.workPath, kind: target.kind})
 	before := target.lockCalls.Load()
 	err := host.Restart(t.Context(), "Work")
-	if !errors.Is(err, ErrFileConflict) || !strings.Contains(err.Error(), "Home") || !strings.Contains(err.Error(), "Work") {
-		t.Fatalf("Restart alias err = %v, want ErrFileConflict naming Work and Home", err)
+	wantPrefix := fmt.Sprintf("restart %q: file %q aliases live instance %q: ", "Work", target.workPath, "Home")
+	if !errors.Is(err, ErrFileConflict) || !strings.HasPrefix(err.Error(), wantPrefix) {
+		t.Fatalf("Restart alias err = %v, want ErrFileConflict starting with %q", err, wantPrefix)
 	}
 	if got := target.lockCalls.Load() - before; got != 0 {
 		t.Fatalf("lockFn called %d times on aliased Restart, want 0", got)
@@ -760,8 +762,9 @@ func testRestartExternalLock(t *testing.T) {
 	}
 	writeSeedFile(t, workPath, seedJournal)
 	_ = openAndLockFile(t, workPath)
-	if err := host.Restart(t.Context(), "Work"); !errors.Is(err, ErrFileConflict) || !errors.Is(err, fileowner.ErrHeld) {
-		t.Fatalf("Restart locked err = %v, want ErrFileConflict + ErrHeld", err)
+	wantPrefix := fmt.Sprintf("restart %q (%q): ", "Work", workPath)
+	if err := host.Restart(t.Context(), "Work"); !errors.Is(err, ErrFileConflict) || !errors.Is(err, fileowner.ErrHeld) || !strings.HasPrefix(err.Error(), wantPrefix) {
+		t.Fatalf("Restart locked err = %v, want ErrFileConflict + ErrHeld starting with %q", err, wantPrefix)
 	}
 	assertFileBytes(t, workPath, []byte(seedJournal))
 }
@@ -1527,6 +1530,7 @@ func TestBookChangesUsesOneDerivedContextAcrossWake(t *testing.T) {
 
 type observedStore struct {
 	inner   *publishedBook
+	entered atomic.Int32
 	reads   atomic.Int32
 	allowed atomic.Int32
 	notify  chan struct{}
@@ -1548,15 +1552,23 @@ func (o *observedStore) planWrite(r notes.Request) (notes.Note, notes.Result, bo
 }
 
 func (o *observedStore) since(after notes.Position) ([]notes.Change, <-chan struct{}, error) {
-	n := o.reads.Add(1)
-	select {
-	case o.notify <- struct{}{}:
-	default:
-	}
+	n := o.entered.Add(1)
 	if n > o.allowed.Load() {
+		o.reads.Add(1)
+		notifySignal(o.notify)
 		return nil, nil, errUnexpectedReread
 	}
-	return o.inner.since(after)
+	changes, ch, err := o.inner.since(after)
+	o.reads.Add(1)
+	notifySignal(o.notify)
+	return changes, ch, err
+}
+
+func notifySignal(ch chan<- struct{}) {
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
 }
 
 type observedBook struct {
@@ -1581,6 +1593,10 @@ func newObservedBook() observedBook {
 }
 
 func testSingleBudgetExpiresAfterWakes(t *testing.T) {
+	synctest.Test(t, runSingleBudgetExpiresAfterWakes)
+}
+
+func runSingleBudgetExpiresAfterWakes(t *testing.T) {
 	obs := newObservedBook()
 	var wg sync.WaitGroup
 	registerTeardown(t, &wg, obs.clock)
@@ -1598,6 +1614,10 @@ func testSingleBudgetExpiresAfterWakes(t *testing.T) {
 }
 
 func testSingleBudgetDeliversAfterWake(t *testing.T) {
+	synctest.Test(t, runSingleBudgetDeliversAfterWake)
+}
+
+func runSingleBudgetDeliversAfterWake(t *testing.T) {
 	obs := newObservedBook()
 	var wg sync.WaitGroup
 	registerTeardown(t, &wg, obs.clock)
@@ -1624,6 +1644,7 @@ func awaitInitialBookWait(t *testing.T, obs observedBook) waitHandle {
 	t.Helper()
 	awaitReadsAtLeast(t, obs.store, 1)
 	wait := nextWait(t, obs.clock, testWaitBudget)
+	synctest.Wait()
 	if got := obs.timeoutCalls.Load(); got != 1 {
 		t.Fatalf("timeout calls at initial wait = %d, want 1", got)
 	}
@@ -1635,6 +1656,7 @@ func assertObservedSpuriousWake(t *testing.T, obs observedBook, wantRead int32) 
 	obs.store.allowed.Store(wantRead)
 	pulseStoreWake(obs.store.inner)
 	awaitReadsAtLeast(t, obs.store, wantRead)
+	synctest.Wait()
 	if got := obs.store.reads.Load(); got != wantRead {
 		t.Fatalf("observed reread count = %d, want %d", got, wantRead)
 	}
@@ -1921,35 +1943,45 @@ func newTestObserveDeps(t *testing.T) observeDeps {
 func assertNilComponentRejections(t *testing.T, host *Host) {
 	t.Helper()
 	deps := newTestObserveDeps(t)
-	assertHostNilRejections(t, host)
-	assertJournalNilRejections(t, deps.health)
-	assertBookNilRejections(t, deps)
-	assertClientNilRejections(t, deps.health)
-	if err := TimingModule(nil).Err(); !errors.Is(err, inject.ErrNil) {
-		t.Fatalf("TimingModule(nil).Err() = %v, want %v", err, inject.ErrNil)
-	}
+	t.Run("host", func(t *testing.T) { assertHostNilRejections(t, host) })
+	t.Run("journal", func(t *testing.T) { assertJournalNilRejections(t, deps.health) })
+	t.Run("book", func(t *testing.T) { assertBookNilRejections(t, deps) })
+	t.Run("client", func(t *testing.T) { assertClientNilRejections(t, deps.health) })
+	t.Run("TimingModule nil", func(t *testing.T) {
+		if err := TimingModule(nil).Err(); !errors.Is(err, inject.ErrNil) {
+			t.Fatalf("TimingModule(nil).Err() = %v, want %v", err, inject.ErrNil)
+		}
+	})
 }
 
 func assertHostNilRejections(t *testing.T, host *Host) {
 	t.Helper()
-	if err := host.Close(nil); !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
-		t.Fatalf("Close(nil) = %v, want %v", err, ErrNilComponent)
-	}
-	if err := host.Stop(nil, "Shared"); !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
-		t.Fatalf("Stop(nil) = %v, want %v", err, ErrNilComponent)
-	}
-	if err := host.Restart(nil, "Shared"); !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
-		t.Fatalf("Restart(nil) = %v, want %v", err, ErrNilComponent)
-	}
-	assertStartHostNilConfigs(t)
+	t.Run("Close nil ctx", func(t *testing.T) {
+		if err := host.Close(nil); !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
+			t.Fatalf("Close(nil) = %v, want %v", err, ErrNilComponent)
+		}
+	})
+	t.Run("Stop nil ctx", func(t *testing.T) {
+		if err := host.Stop(nil, "Shared"); !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
+			t.Fatalf("Stop(nil) = %v, want %v", err, ErrNilComponent)
+		}
+	})
+	t.Run("Restart nil ctx", func(t *testing.T) {
+		if err := host.Restart(nil, "Shared"); !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
+			t.Fatalf("Restart(nil) = %v, want %v", err, ErrNilComponent)
+		}
+	})
+	t.Run("startHost", assertStartHostNilConfigs)
 }
 
 func assertStartHostNilConfigs(t *testing.T) {
 	t.Helper()
-	valid := hostConfig{name: "bad", timeout: context.WithTimeout, lockFn: fileowner.Lock, newGate: newTurnGate}
-	if h, err := startHost(nil, valid); h != nil || !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
-		t.Fatalf("startHost(nil ctx) = (%v, %v), want nil + %v", h, err, ErrNilComponent)
-	}
+	t.Run("nil ctx", func(t *testing.T) {
+		valid := hostConfig{name: "bad", timeout: context.WithTimeout, lockFn: fileowner.Lock, newGate: newTurnGate}
+		if h, err := startHost(nil, valid); h != nil || !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
+			t.Fatalf("startHost(nil ctx) = (%v, %v), want nil + %v", h, err, ErrNilComponent)
+		}
+	})
 	tests := []struct {
 		name string
 		cfg  hostConfig
@@ -1959,9 +1991,11 @@ func assertStartHostNilConfigs(t *testing.T) {
 		{name: "nil gate", cfg: hostConfig{name: "bad", timeout: context.WithTimeout, lockFn: fileowner.Lock}},
 	}
 	for _, tt := range tests {
-		if h, err := startHost(t.Context(), tt.cfg); h != nil || !errors.Is(err, ErrNilComponent) {
-			t.Fatalf("startHost(%s) = (%v, %v), want nil + %v", tt.name, h, err, ErrNilComponent)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			if h, err := startHost(t.Context(), tt.cfg); h != nil || !errors.Is(err, ErrNilComponent) {
+				t.Fatalf("startHost(%s) = (%v, %v), want nil + %v", tt.name, h, err, ErrNilComponent)
+			}
+		})
 	}
 }
 
@@ -1977,9 +2011,11 @@ func assertJournalNilRejections(t *testing.T, health *observe.Health) {
 		{name: "nil wrapSink", opts: journalOptions{health: health, handoff: handoff}},
 	}
 	for _, tt := range tests {
-		if j, err := newJournal(tt.opts); j != nil || !errors.Is(err, ErrNilComponent) {
-			t.Fatalf("newJournal(%s) = (%v, %v), want nil + %v", tt.name, j, err, ErrNilComponent)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			if j, err := newJournal(tt.opts); j != nil || !errors.Is(err, ErrNilComponent) {
+				t.Fatalf("newJournal(%s) = (%v, %v), want nil + %v", tt.name, j, err, ErrNilComponent)
+			}
+		})
 	}
 }
 
@@ -1998,9 +2034,11 @@ func assertBookNilRejections(t *testing.T, deps observeDeps) {
 		{name: "nil gate", opts: bookOptions{journal: j, meter: deps.meter, timeout: context.WithTimeout, store: store}},
 	}
 	for _, tt := range tests {
-		if b, err := newBook(tt.opts); b != nil || !errors.Is(err, ErrNilComponent) {
-			t.Fatalf("newBook(%s) = (%v, %v), want nil + %v", tt.name, b, err, ErrNilComponent)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			if b, err := newBook(tt.opts); b != nil || !errors.Is(err, ErrNilComponent) {
+				t.Fatalf("newBook(%s) = (%v, %v), want nil + %v", tt.name, b, err, ErrNilComponent)
+			}
+		})
 	}
 }
 
@@ -2016,9 +2054,11 @@ func assertClientNilRejections(t *testing.T, health *observe.Health) {
 		{name: "nil http", opts: clientOptions{address: "http://127.0.0.1", every: testPollEvery, health: health, timeout: context.WithTimeout}},
 	}
 	for _, tt := range tests {
-		if c, err := newClient(tt.opts); c != nil || !errors.Is(err, ErrNilComponent) {
-			t.Fatalf("newClient(%s) = (%v, %v), want nil + %v", tt.name, c, err, ErrNilComponent)
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			if c, err := newClient(tt.opts); c != nil || !errors.Is(err, ErrNilComponent) {
+				t.Fatalf("newClient(%s) = (%v, %v), want nil + %v", tt.name, c, err, ErrNilComponent)
+			}
+		})
 	}
 }
 

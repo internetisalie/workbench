@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -581,9 +582,9 @@ func runPairAliasCase(t *testing.T, pair [2]string, kind string) {
 		t.Fatalf("Start returned non-nil host on alias")
 	}
 	assertConflictUnchanged(t, err, conflictExpectation{
-		wantRows:  []string{pair[0], pair[1]},
-		path:      fix.basePath,
-		wantBytes: []byte(seedPrefix),
+		wantPrefix: fmt.Sprintf("instances %q and %q use the same journal file (", pair[0], pair[1]),
+		path:       fix.basePath,
+		wantBytes:  []byte(seedPrefix),
 	})
 	assertFileUnchanged(t, fix.otherPath, []byte(seedPrefix))
 }
@@ -603,9 +604,9 @@ func runTripleAliasCase(t *testing.T, kind string) {
 		t.Fatalf("Start returned non-nil host on triple alias")
 	}
 	assertConflictUnchanged(t, err, conflictExpectation{
-		wantRows:  []string{"Work", "Home"},
-		path:      basePath,
-		wantBytes: []byte(seedPrefix),
+		wantPrefix: fmt.Sprintf("instances %q and %q use the same journal file (", "Work", "Home"),
+		path:       basePath,
+		wantBytes:  []byte(seedPrefix),
 	})
 }
 
@@ -632,9 +633,9 @@ func assertDistinctExternalLockRejected(t *testing.T, workPath, homePath string)
 		t.Fatalf("Start returned non-nil host on external lock")
 	}
 	assertConflictUnchanged(t, startErr, conflictExpectation{
-		wantRows:  []string{"Home"},
-		path:      homePath,
-		wantBytes: []byte(seedPrefix),
+		wantPrefix: fmt.Sprintf("instance %q (%q): ", "Home", homePath),
+		path:       homePath,
+		wantBytes:  []byte(seedPrefix),
 	})
 	assertFileUnchanged(t, workPath, []byte(seedPrefix))
 }
@@ -705,8 +706,9 @@ type linkSpec struct {
 }
 
 type fileSnapshot struct {
-	path  string
-	bytes []byte
+	workPath string
+	path     string
+	bytes    []byte
 }
 
 func runRestartAliasCase(t *testing.T, kind string) {
@@ -717,7 +719,7 @@ func runRestartAliasCase(t *testing.T, kind string) {
 	if r := supply.Of(host, "Home").Write(t.Context(), notes.Request{Number: "A", Text: "tea"}); r != (notes.Result{Outcome: notes.Accepted, Note: notes.Note{ID: "NOTE-1", Text: "tea"}}) {
 		t.Fatalf("seed Home = %+v, want accepted NOTE-1 tea", r)
 	}
-	snap := fileSnapshot{path: homePath, bytes: readBytes(t, homePath)}
+	snap := fileSnapshot{workPath: workPath, path: homePath, bytes: readBytes(t, homePath)}
 	if err := host.Stop(t.Context(), "Work"); err != nil {
 		t.Fatalf("Stop Work: %v", err)
 	}
@@ -727,8 +729,9 @@ func runRestartAliasCase(t *testing.T, kind string) {
 
 func assertRestartAliasRefused(t *testing.T, host *supply.Host, home fileSnapshot) {
 	t.Helper()
-	if err := host.Restart(t.Context(), "Work"); !errors.Is(err, supply.ErrFileConflict) || !strings.Contains(err.Error(), "Work") || !strings.Contains(err.Error(), "Home") {
-		t.Fatalf("Restart err = %v, want ErrFileConflict naming Work and Home", err)
+	wantPrefix := fmt.Sprintf("restart %q: file %q aliases live instance %q: ", "Work", home.workPath, "Home")
+	if err := host.Restart(t.Context(), "Work"); !errors.Is(err, supply.ErrFileConflict) || !strings.HasPrefix(err.Error(), wantPrefix) {
+		t.Fatalf("Restart err = %v, want ErrFileConflict starting with %q", err, wantPrefix)
 	}
 	if list, listErr := supply.Of(host, "Work").List(t.Context()); !errors.Is(listErr, notes.ErrStopped) || list.At != 0 || len(list.Notes) != 0 {
 		t.Fatalf("Work List after refused Restart = (%+v, %v), want zero + %v", list, listErr, notes.ErrStopped)
@@ -814,9 +817,9 @@ func assertLegacyFixtureReplays(t *testing.T, svc notes.Notes, want expectedJour
 }
 
 type journalCase struct {
-	name    string
-	content []byte
-	wantKey string
+	name       string
+	content    []byte
+	wantDetail string
 }
 
 // loom:tc LDT-065-REQ#TC-30a
@@ -830,7 +833,7 @@ func TestJournalStartupFramingAndRawMatrix(t *testing.T) {
 func runJournalRejectCases(t *testing.T, cases []journalCase) {
 	t.Helper()
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) { assertJournalLine2Rejected(t, tc.content, tc.wantKey) })
+		t.Run(tc.name, func(t *testing.T) { assertJournalLine2Rejected(t, tc.content, tc.wantDetail) })
 	}
 }
 
@@ -841,17 +844,17 @@ func line2Fixture(line2 string) []byte {
 func framingRejectCases() []journalCase {
 	validB := `{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`
 	return []journalCase{
-		{name: "raw CR between keys", content: line2Fixture(`{"request":{"number":"B",` + "\r" + `"text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`)},
-		{name: "doubled CR before LF", content: line2Fixture(validB + "\r\r")},
-		{name: "bare CR only in tail", content: []byte(seedValidLine + "\n" + seedTail + "\r")},
-		{name: "malformed JSON", content: line2Fixture(`{"request":`)},
-		{name: "empty line", content: line2Fixture("")},
-		{name: "spaces line", content: line2Fixture("   \t ")},
-		{name: "array line", content: line2Fixture("[]")},
-		{name: "null line", content: line2Fixture("null")},
-		{name: "empty object", content: line2Fixture("{}"), wantKey: "request"},
-		{name: "second JSON object", content: line2Fixture(validB + validB)},
-		{name: "trailing junk", content: line2Fixture(validB + " junk")},
+		{name: "raw CR between keys", content: line2Fixture(`{"request":{"number":"B",` + "\r" + `"text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "bare carriage return"},
+		{name: "doubled CR before LF", content: line2Fixture(validB + "\r\r"), wantDetail: "bare carriage return"},
+		{name: "bare CR only in tail", content: []byte(seedValidLine + "\n" + seedTail + "\r"), wantDetail: "bare carriage return in trailing line"},
+		{name: "malformed JSON", content: line2Fixture(`{"request":`), wantDetail: "read member \"request\": "},
+		{name: "empty line", content: line2Fixture(""), wantDetail: "empty line"},
+		{name: "spaces line", content: line2Fixture("   \t "), wantDetail: "empty line"},
+		{name: "array line", content: line2Fixture("[]"), wantDetail: "expected JSON object"},
+		{name: "null line", content: line2Fixture("null"), wantDetail: "expected JSON object"},
+		{name: "empty object", content: line2Fixture("{}"), wantDetail: "missing request"},
+		{name: "second JSON object", content: line2Fixture(validB + validB), wantDetail: "unexpected trailing JSON value"},
+		{name: "trailing junk", content: line2Fixture(validB + " junk"), wantDetail: "trailing data: "},
 	}
 }
 
@@ -861,40 +864,40 @@ func fieldRejectCases() []journalCase {
 
 func requestFieldRejectCases() []journalCase {
 	return []journalCase{
-		{name: "missing request", content: line2Fixture(`{"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request"},
-		{name: "null request", content: line2Fixture(`{"request":null,"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request"},
-		{name: "mistyped request", content: line2Fixture(`{"request":[],"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request"},
-		{name: "case variant Request", content: line2Fixture(`{"Request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request"},
-		{name: "missing request.number", content: line2Fixture(`{"request":{"text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.number"},
-		{name: "null request.number", content: line2Fixture(`{"request":{"number":null,"text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.number"},
-		{name: "empty request.number", content: line2Fixture(`{"request":{"number":"","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.number"},
-		{name: "mistyped request.number", content: line2Fixture(`{"request":{"number":1,"text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.number"},
-		{name: "case variant request.Number", content: line2Fixture(`{"request":{"Number":"B","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.number"},
-		{name: "missing request.text", content: line2Fixture(`{"request":{"number":"B"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.text"},
-		{name: "null request.text", content: line2Fixture(`{"request":{"number":"B","text":null},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.text"},
-		{name: "empty request.text", content: line2Fixture(`{"request":{"number":"B","text":""},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.text"},
-		{name: "mistyped request.text", content: line2Fixture(`{"request":{"number":"B","text":true},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.text"},
-		{name: "case variant request.Text", content: line2Fixture(`{"request":{"number":"B","Text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.text"},
-		{name: "mistyped request.id", content: line2Fixture(`{"request":{"number":"B","id":42,"text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.id"},
+		{name: "missing request", content: line2Fixture(`{"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "missing request"},
+		{name: "null request", content: line2Fixture(`{"request":null,"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "null request"},
+		{name: "mistyped request", content: line2Fixture(`{"request":[],"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "invalid request: "},
+		{name: "case variant Request", content: line2Fixture(`{"Request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "missing request"},
+		{name: "missing request.number", content: line2Fixture(`{"request":{"text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "missing request.number"},
+		{name: "null request.number", content: line2Fixture(`{"request":{"number":null,"text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "null request.number"},
+		{name: "empty request.number", content: line2Fixture(`{"request":{"number":"","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "empty request.number"},
+		{name: "mistyped request.number", content: line2Fixture(`{"request":{"number":1,"text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "invalid request.number: "},
+		{name: "case variant request.Number", content: line2Fixture(`{"request":{"Number":"B","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "missing request.number"},
+		{name: "missing request.text", content: line2Fixture(`{"request":{"number":"B"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "missing request.text"},
+		{name: "null request.text", content: line2Fixture(`{"request":{"number":"B","text":null},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "null request.text"},
+		{name: "empty request.text", content: line2Fixture(`{"request":{"number":"B","text":""},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "empty request.text"},
+		{name: "mistyped request.text", content: line2Fixture(`{"request":{"number":"B","text":true},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "invalid request.text: "},
+		{name: "case variant request.Text", content: line2Fixture(`{"request":{"number":"B","Text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "missing request.text"},
+		{name: "mistyped request.id", content: line2Fixture(`{"request":{"number":"B","id":42,"text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "invalid request.id: "},
 	}
 }
 
 func noteFieldRejectCases() []journalCase {
 	return []journalCase{
-		{name: "missing note", content: line2Fixture(`{"request":{"number":"B","text":"milk"}}`), wantKey: "note"},
-		{name: "null note", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":null}`), wantKey: "note"},
-		{name: "mistyped note", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":123}`), wantKey: "note"},
-		{name: "case variant Note", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"Note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "note"},
-		{name: "missing note.id", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"text":"milk"}}`), wantKey: "note.id"},
-		{name: "null note.id", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":null,"text":"milk"}}`), wantKey: "note.id"},
-		{name: "empty note.id", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"","text":"milk"}}`), wantKey: "note.id"},
-		{name: "mistyped note.id", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":9,"text":"milk"}}`), wantKey: "note.id"},
-		{name: "case variant note.ID", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"ID":"NOTE-2","text":"milk"}}`), wantKey: "note.id"},
-		{name: "missing note.text", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2"}}`), wantKey: "note.text"},
-		{name: "null note.text", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":null}}`), wantKey: "note.text"},
-		{name: "empty note.text", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":""}}`), wantKey: "note.text"},
-		{name: "mistyped note.text", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":[]}}`), wantKey: "note.text"},
-		{name: "case variant note.Text", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","Text":"milk"}}`), wantKey: "note.text"},
+		{name: "missing note", content: line2Fixture(`{"request":{"number":"B","text":"milk"}}`), wantDetail: "missing note"},
+		{name: "null note", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":null}`), wantDetail: "null note"},
+		{name: "mistyped note", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":123}`), wantDetail: "invalid note: "},
+		{name: "case variant Note", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"Note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "missing note"},
+		{name: "missing note.id", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"text":"milk"}}`), wantDetail: "missing note.id"},
+		{name: "null note.id", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":null,"text":"milk"}}`), wantDetail: "null note.id"},
+		{name: "empty note.id", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"","text":"milk"}}`), wantDetail: "empty note.id"},
+		{name: "mistyped note.id", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":9,"text":"milk"}}`), wantDetail: "invalid note.id: "},
+		{name: "case variant note.ID", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"ID":"NOTE-2","text":"milk"}}`), wantDetail: "missing note.id"},
+		{name: "missing note.text", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2"}}`), wantDetail: "missing note.text"},
+		{name: "null note.text", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":null}}`), wantDetail: "null note.text"},
+		{name: "empty note.text", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":""}}`), wantDetail: "empty note.text"},
+		{name: "mistyped note.text", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":[]}}`), wantDetail: "invalid note.text: "},
+		{name: "case variant note.Text", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","Text":"milk"}}`), wantDetail: "missing note.text"},
 	}
 }
 
@@ -906,17 +909,17 @@ func boundAndUTF8RejectCases() []journalCase {
 	badNoteText := append([]byte(seedValidLine+"\n"+`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":"mi`), 0xff)
 	badNoteText = append(badNoteText, []byte(`lk"}}`+"\n"+seedTail)...)
 	return []journalCase{
-		{name: "request.number 129 bytes", content: line2Fixture(`{"request":{"number":"` + overName + `","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.number"},
-		{name: "request.id 129 bytes", content: line2Fixture(`{"request":{"number":"B","id":"` + overName + `","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.id"},
-		{name: "request.text 65537 bytes", content: line2Fixture(`{"request":{"number":"B","text":"` + overText + `"},"note":{"id":"NOTE-2","text":"milk"}}`), wantKey: "request.text"},
-		{name: "note.id 129 bytes", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"` + overName + `","text":"milk"}}`), wantKey: "note.id"},
-		{name: "note.text 65537 bytes", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":"` + overText + `"}}`), wantKey: "note.text"},
-		{name: "raw 0xff in request.text", content: badReqText},
-		{name: "raw 0xff in note.text", content: badNoteText},
+		{name: "request.number 129 bytes", content: line2Fixture(`{"request":{"number":"` + overName + `","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "request.number exceeds 128 bytes"},
+		{name: "request.id 129 bytes", content: line2Fixture(`{"request":{"number":"B","id":"` + overName + `","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "request.id exceeds 128 bytes"},
+		{name: "request.text 65537 bytes", content: line2Fixture(`{"request":{"number":"B","text":"` + overText + `"},"note":{"id":"NOTE-2","text":"milk"}}`), wantDetail: "request.text exceeds 65536 bytes"},
+		{name: "note.id 129 bytes", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"` + overName + `","text":"milk"}}`), wantDetail: "note.id exceeds 128 bytes"},
+		{name: "note.text 65537 bytes", content: line2Fixture(`{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":"` + overText + `"}}`), wantDetail: "note.text exceeds 65536 bytes"},
+		{name: "raw 0xff in request.text", content: badReqText, wantDetail: "invalid UTF-8"},
+		{name: "raw 0xff in note.text", content: badNoteText, wantDetail: "invalid UTF-8"},
 	}
 }
 
-func assertJournalLine2Rejected(t *testing.T, raw []byte, wantKey string) {
+func assertJournalLine2Rejected(t *testing.T, raw []byte, wantDetail string) {
 	t.Helper()
 	path := file(t)
 	if err := os.WriteFile(path, raw, testMode); err != nil {
@@ -927,16 +930,36 @@ func assertJournalLine2Rejected(t *testing.T, raw []byte, wantKey string) {
 	if view.State != observe.Failed {
 		t.Fatalf("Work state = %s, want failed", view.State)
 	}
-	if !strings.Contains(view.Reason, path) || !strings.Contains(view.Reason, "line 2") {
-		t.Fatalf("reason %q must name path %q and line 2", view.Reason, path)
-	}
-	if wantKey != "" && !strings.Contains(view.Reason, wantKey) {
-		t.Fatalf("reason %q must name offending key %q", view.Reason, wantKey)
-	}
+	assertJournalLine2Diagnostic(t, journalDiagnostic{reason: view.Reason, path: path, wantDetail: wantDetail})
 	if list, err := supply.Of(host, "Work").List(t.Context()); !errors.Is(err, notes.ErrStopped) || list.At != 0 || len(list.Notes) != 0 {
 		t.Fatalf("failed journal published list: (%+v, %v)", list, err)
 	}
 	assertFileUnchanged(t, path, raw)
+}
+
+type journalDiagnostic struct {
+	reason     string
+	path       string
+	wantDetail string
+}
+
+func assertJournalLine2Diagnostic(t *testing.T, diag journalDiagnostic) {
+	t.Helper()
+	prefix := diag.path + ", line 2: "
+	_, detail, ok := strings.Cut(diag.reason, prefix)
+	if !ok {
+		t.Fatalf("reason %q must contain %q", diag.reason, prefix)
+	}
+	if !matchesJournalDetail(detail, diag.wantDetail) {
+		t.Fatalf("line 2 diagnostic = %q (full reason %q), want %q", detail, diag.reason, diag.wantDetail)
+	}
+}
+
+func matchesJournalDetail(detail, want string) bool {
+	if strings.HasSuffix(want, ": ") {
+		return strings.HasPrefix(detail, want)
+	}
+	return detail == want
 }
 
 type positiveJournalCase struct {
@@ -1109,20 +1132,15 @@ func assertFileUnchanged(t *testing.T, path string, want []byte) {
 }
 
 type conflictExpectation struct {
-	wantRows  []string
-	path      string
-	wantBytes []byte
+	wantPrefix string
+	path       string
+	wantBytes  []byte
 }
 
 func assertConflictUnchanged(t *testing.T, err error, want conflictExpectation) {
 	t.Helper()
-	if !errors.Is(err, supply.ErrFileConflict) {
-		t.Fatalf("Start err = %v, want %v", err, supply.ErrFileConflict)
-	}
-	for _, row := range want.wantRows {
-		if !strings.Contains(err.Error(), row) {
-			t.Fatalf("Start err %q missing instance %q", err.Error(), row)
-		}
+	if !errors.Is(err, supply.ErrFileConflict) || !strings.HasPrefix(err.Error(), want.wantPrefix) {
+		t.Fatalf("Start err = %v, want %v starting with %q", err, supply.ErrFileConflict, want.wantPrefix)
 	}
 	assertFileUnchanged(t, want.path, want.wantBytes)
 }
