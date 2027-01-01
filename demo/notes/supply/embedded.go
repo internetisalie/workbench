@@ -33,6 +33,47 @@ type syncWriter interface {
 	Sync() error
 }
 
+type turnGate interface {
+	Acquire(context.Context) error
+	Release()
+}
+
+type channelGate struct {
+	busy chan struct{}
+}
+
+func newTurnGate() turnGate {
+	return channelGate{busy: make(chan struct{}, 1)}
+}
+
+func (g channelGate) Acquire(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case g.busy <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-g.busy
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (g channelGate) Release() {
+	<-g.busy
+}
+
+type bookStore interface {
+	init([]entry)
+	snapshot() notes.List
+	since(notes.Position) ([]notes.Change, <-chan struct{}, error)
+	planWrite(notes.Request) (notes.Note, notes.Result, bool)
+	publish(entry)
+}
+
 type preparedFile struct {
 	file    *os.File
 	info    os.FileInfo
@@ -40,10 +81,9 @@ type preparedFile struct {
 }
 
 type fileHandoff struct {
-	mu       sync.Mutex
-	path     string
-	ready    *preparedFile
-	wrapSink func(*os.File) syncWriter
+	mu    sync.Mutex
+	path  string
+	ready *preparedFile
 }
 
 func (f *fileHandoff) stage(p *preparedFile) {
@@ -73,23 +113,62 @@ func (f *fileHandoff) releaseUnclaimed() {
 	}
 }
 
+type localRowOptions struct {
+	path     string
+	why      string
+	wrapSink func(*os.File) syncWriter
+	newStore func() bookStore
+	newGate  func() turnGate
+}
+
 // InFile is the row of an instance that keeps its notes in the file at path.
 func InFile(instance, path, why string) Row {
-	handoff := &fileHandoff{path: path}
+	return inFile(instance, localRowOptions{
+		path:     path,
+		why:      why,
+		wrapSink: fileSyncWriter,
+		newStore: newPublishedStore,
+		newGate:  newTurnGate,
+	})
+}
+
+func fileSyncWriter(file *os.File) syncWriter { return file }
+
+func inFile(instance string, opts localRowOptions) Row {
+	handoff := &fileHandoff{path: opts.path}
 	return Row{
 		Instance: instance,
 		Module: inject.NewModule("notes-file",
 			inject.Provide[*journal](func(health *observe.Health) (*journal, error) {
-				if health == nil {
-					return nil, fmt.Errorf("new journal: health: %w", ErrNilComponent)
-				}
-				return &journal{path: path, health: health, handoff: handoff}, nil
+				return newJournal(journalOptions{health: health, handoff: handoff, wrapSink: opts.wrapSink})
 			}),
-			inject.Provide[notes.Notes](newBook, inject.Note(cmp.Or(why, "notes in this process"))),
+			inject.Provide[notes.Notes](func(j *journal, meter *observe.Meter, timeout timeoutFunc) (notes.Notes, error) {
+				return newBook(bookOptions{
+					journal: j,
+					meter:   meter,
+					timeout: timeout,
+					store:   buildStore(opts.newStore),
+					gate:    buildGate(opts.newGate),
+				})
+			}, inject.Note(cmp.Or(opts.why, "notes in this process"))),
 			inject.Offers[notes.Notes](),
 		),
 		local: handoff,
 	}
+}
+
+func buildStore(fn func() bookStore) bookStore {
+	if fn == nil {
+		return nil
+	}
+	return fn()
+}
+
+func buildGate(fn func() turnGate) turnGate {
+	if fn == nil {
+		return nil
+	}
+	return fn()
 }
 
 // entry is a request that was carried out, with the note it led to. Requests are kept so
@@ -99,20 +178,39 @@ type entry struct {
 	Note    notes.Note    `json:"note"`
 }
 
+type journalOptions struct {
+	health   *observe.Health
+	handoff  *fileHandoff
+	wrapSink func(*os.File) syncWriter
+}
+
+func newJournal(opts journalOptions) (*journal, error) {
+	if opts.health == nil {
+		return nil, fmt.Errorf("new journal: health: %w", ErrNilComponent)
+	}
+	if opts.handoff == nil {
+		return nil, fmt.Errorf("new journal: handoff: %w", ErrNilComponent)
+	}
+	if opts.wrapSink == nil {
+		return nil, fmt.Errorf("new journal: writer: %w", ErrNilComponent)
+	}
+	return &journal{health: opts.health, handoff: opts.handoff, wrapSink: opts.wrapSink}, nil
+}
+
 // journal is a file with one entry a line. Entries are only ever added.
 type journal struct {
-	path    string
-	health  *observe.Health
-	handoff *fileHandoff
-	file    *os.File
-	writer  syncWriter
-	entries []entry
-	failed  error
+	health   *observe.Health
+	handoff  *fileHandoff
+	wrapSink func(*os.File) syncWriter
+	file     *os.File
+	writer   syncWriter
+	entries  []entry
+	failed   error
 }
 
 // Startup validates the framed journal prefix before truncating an unterminated tail.
 func (j *journal) Startup() (err error) {
-	file, err := openJournalDescriptor(j.path, j.handoff)
+	file, err := openJournalDescriptor(j.handoff)
 	if err != nil {
 		return err
 	}
@@ -127,16 +225,14 @@ func (j *journal) Startup() (err error) {
 	return j.loadAndRepair()
 }
 
-func openJournalDescriptor(path string, handoff *fileHandoff) (*os.File, error) {
-	if handoff != nil {
-		if prepared, ok := handoff.claim(); ok {
-			if prepared.openErr != nil {
-				return nil, prepared.openErr
-			}
-			return prepared.file, nil
+func openJournalDescriptor(handoff *fileHandoff) (*os.File, error) {
+	if prepared, ok := handoff.claim(); ok {
+		if prepared.openErr != nil {
+			return nil, prepared.openErr
 		}
+		return prepared.file, nil
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, journalFileMode)
+	file, err := os.OpenFile(handoff.path, os.O_CREATE|os.O_RDWR, journalFileMode)
 	if err != nil {
 		return nil, err
 	}
@@ -147,32 +243,26 @@ func openJournalDescriptor(path string, handoff *fileHandoff) (*os.File, error) 
 }
 
 func (j *journal) loadAndRepair() error {
+	path := j.handoff.path
 	data, err := io.ReadAll(j.file)
 	if err != nil {
-		return fmt.Errorf("read %s: %w", j.path, err)
+		return fmt.Errorf("read %s: %w", path, err)
 	}
-	entries, end, err := parseJournalData(j.path, data)
+	entries, end, err := parseJournalData(path, data)
 	if err != nil {
 		return err
 	}
 	if int64(len(data)) != end {
 		if err := j.file.Truncate(end); err != nil {
-			return fmt.Errorf("truncate %s: %w", j.path, err)
+			return fmt.Errorf("truncate %s: %w", path, err)
 		}
 	}
 	if _, err := j.file.Seek(end, io.SeekStart); err != nil {
-		return fmt.Errorf("seek %s: %w", j.path, err)
+		return fmt.Errorf("seek %s: %w", path, err)
 	}
-	j.writer = selectJournalWriter(j.file, j.handoff)
+	j.writer = j.wrapSink(j.file)
 	j.entries = entries
 	return nil
-}
-
-func selectJournalWriter(file *os.File, handoff *fileHandoff) syncWriter {
-	if handoff != nil && handoff.wrapSink != nil {
-		return handoff.wrapSink(file)
-	}
-	return file
 }
 
 func (j *journal) Shutdown() error {
@@ -204,13 +294,22 @@ func (j *journal) append(e entry) error {
 }
 
 type publishedBook struct {
+	mu      sync.Mutex
 	entries []entry
 	list    notes.List
 	numbers map[string]int
 	changed chan struct{}
 }
 
+func newPublishedStore() bookStore {
+	p := &publishedBook{}
+	p.init(nil)
+	return p
+}
+
 func (p *publishedBook) init(entries []entry) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	p.entries = make([]entry, len(entries))
 	copy(p.entries, entries)
 	p.numbers = make(map[string]int, len(entries))
@@ -224,10 +323,14 @@ func (p *publishedBook) init(entries []entry) {
 }
 
 func (p *publishedBook) snapshot() notes.List {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	return notes.List{Notes: slices.Clone(p.list.Notes), At: p.list.At}
 }
 
 func (p *publishedBook) since(after notes.Position) ([]notes.Change, <-chan struct{}, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if after < 0 || after > p.list.At || p.list.At-after > maxChanges {
 		return nil, nil, notes.ErrTooOld
 	}
@@ -244,6 +347,8 @@ func (p *publishedBook) since(after notes.Position) ([]notes.Change, <-chan stru
 }
 
 func (p *publishedBook) planWrite(r notes.Request) (notes.Note, notes.Result, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	if i, ok := p.numbers[r.Number]; ok {
 		if e := p.entries[i]; e.Request == r {
 			return notes.Note{}, notes.Result{Outcome: notes.Accepted, Note: e.Note}, true
@@ -261,6 +366,8 @@ func (p *publishedBook) planWrite(r notes.Request) (notes.Note, notes.Result, bo
 }
 
 func (p *publishedBook) publish(e entry) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	idx := len(p.entries)
 	next := make([]entry, idx+1)
 	copy(next, p.entries)
@@ -272,57 +379,70 @@ func (p *publishedBook) publish(e entry) {
 	p.changed = make(chan struct{})
 }
 
-// book is notes.Notes on top of a journal. Writers serialize on writeMu while readers
-// take only the short pubMu lock and never block on disk I/O.
+type bookOptions struct {
+	journal *journal
+	meter   *observe.Meter
+	timeout timeoutFunc
+	store   bookStore
+	gate    turnGate
+}
+
+// book is notes.Notes on top of a journal. Writers serialize through gate without
+// holding a mutex over disk I/O or store locks.
 type book struct {
 	meter   *observe.Meter
 	timeout timeoutFunc
 	journal *journal
-	since   func(notes.Position) ([]notes.Change, <-chan struct{}, error)
-
-	writeMu sync.Mutex
-	pubMu   sync.Mutex
-	state   publishedBook
+	store   bookStore
+	gate    turnGate
 }
 
-func newBook(j *journal, meter *observe.Meter, timeout timeoutFunc) (notes.Notes, error) {
-	if j == nil {
+func newBook(opts bookOptions) (notes.Notes, error) {
+	if opts.journal == nil {
 		return nil, fmt.Errorf("new book: journal: %w", ErrNilComponent)
 	}
-	if meter == nil {
+	if opts.meter == nil {
 		return nil, fmt.Errorf("new book: meter: %w", ErrNilComponent)
 	}
-	if timeout == nil {
+	if opts.timeout == nil {
 		return nil, fmt.Errorf("new book: timeout: %w", ErrNilComponent)
 	}
-	b := &book{journal: j, meter: meter, timeout: timeout}
-	b.since = func(after notes.Position) ([]notes.Change, <-chan struct{}, error) {
-		return readBookSince(b, after)
+	if opts.store == nil {
+		return nil, fmt.Errorf("new book: store: %w", ErrNilComponent)
 	}
-	b.state.init(nil)
-	return b, nil
+	if opts.gate == nil {
+		return nil, fmt.Errorf("new book: gate: %w", ErrNilComponent)
+	}
+	return &book{
+		journal: opts.journal,
+		meter:   opts.meter,
+		timeout: opts.timeout,
+		store:   opts.store,
+		gate:    opts.gate,
+	}, nil
 }
 
 // Startup runs after that of the journal, which has read the file by then.
 func (b *book) Startup() error {
-	b.pubMu.Lock()
-	b.state.init(b.journal.entries)
-	b.pubMu.Unlock()
+	b.store.init(b.journal.entries)
 	return nil
 }
 
-func (b *book) List(context.Context) (notes.List, error) {
-	b.pubMu.Lock()
-	list := b.state.snapshot()
-	b.pubMu.Unlock()
-	return list, nil
+func (b *book) List(ctx context.Context) (notes.List, error) {
+	if err := ctx.Err(); err != nil {
+		return notes.List{}, err
+	}
+	return b.store.snapshot(), nil
 }
 
 func (b *book) Changes(ctx context.Context, after notes.Position, wait time.Duration) ([]notes.Change, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	changes, changed, err := b.since(after)
+	changes, changed, err := b.store.since(after)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, ctxErr
+	}
 	if err != nil || len(changes) > 0 || wait <= 0 {
 		return changes, err
 	}
@@ -333,9 +453,11 @@ func (b *book) Write(ctx context.Context, r notes.Request) notes.Result {
 	if err := r.Check(); err != nil {
 		return refusedResult(err.Error())
 	}
-	b.writeMu.Lock()
-	defer b.writeMu.Unlock()
-	note, doneResult, done := planBookWrite(b, r)
+	if err := b.gate.Acquire(ctx); err != nil {
+		return refusedResult(err.Error())
+	}
+	defer b.gate.Release()
+	note, doneResult, done := b.store.planWrite(r)
 	if done {
 		return doneResult
 	}
@@ -346,7 +468,8 @@ func (b *book) Write(ctx context.Context, r notes.Request) notes.Result {
 	if err := b.journal.append(e); err != nil {
 		return notes.Result{Outcome: notes.Unknown, Reason: err.Error()}
 	}
-	publishBookEntry(b, e)
+	b.store.publish(e)
+	b.meter.Count("written", 1)
 	return notes.Result{Outcome: notes.Accepted, Note: note}
 }
 
@@ -356,44 +479,41 @@ type changeWait struct {
 	changed <-chan struct{}
 }
 
-func readBookSince(b *book, after notes.Position) ([]notes.Change, <-chan struct{}, error) {
-	b.pubMu.Lock()
-	defer b.pubMu.Unlock()
-	return b.state.since(after)
-}
-
 func waitBookChanges(ctx context.Context, b *book, req changeWait) ([]notes.Change, error) {
 	waitCtx, cancel := b.timeout(ctx, req.wait)
 	defer cancel()
 	changed := req.changed
 	for {
 		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-waitCtx.Done():
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, nil
 		case <-changed:
-			changes, nextChanged, err := b.since(req.after)
-			if err != nil || len(changes) > 0 {
+			changes, nextChanged, done, err := rereadBookChanges(ctx, b, req.after)
+			if done {
 				return changes, err
 			}
 			changed = nextChanged
-		case <-waitCtx.Done():
-			if ctx.Err() != nil {
-				return nil, ctx.Err()
-			}
-			return nil, nil
 		}
 	}
 }
 
-func planBookWrite(b *book, r notes.Request) (notes.Note, notes.Result, bool) {
-	b.pubMu.Lock()
-	defer b.pubMu.Unlock()
-	return b.state.planWrite(r)
-}
-
-func publishBookEntry(b *book, e entry) {
-	b.pubMu.Lock()
-	b.state.publish(e)
-	b.pubMu.Unlock()
-	b.meter.Count("written", 1)
+func rereadBookChanges(ctx context.Context, b *book, after notes.Position) ([]notes.Change, <-chan struct{}, bool, error) {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, nil, true, ctxErr
+	}
+	changes, nextChanged, err := b.store.since(after)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return nil, nil, true, ctxErr
+	}
+	if err != nil || len(changes) > 0 {
+		return changes, nil, true, err
+	}
+	return nil, nextChanged, false, nil
 }
 
 func refusedResult(reason string) notes.Result {

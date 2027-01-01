@@ -4,7 +4,7 @@ This repository is public, so this page describes behavior only. The demo uses G
 
 ## What Glimmer provides
 
-Glimmer v0.48.0's `inject/v2` describes an application as modules in containers, plans what a command needs before building anything, and runs it: it starts providers before their users, keeps a failed container and its cause, stops everything within a deadline, and lets children start and close under a parent. Its `observe` package gives each container its own logger, counters and health, including parts and children.
+Glimmer v0.48.0's `inject/v2` describes an application as modules in containers, plans what a command needs before building anything, and runs it: it starts providers before their users, keeps a failed container and its cause, bounds close observation by `StopTimeout` while continuing cleanup until admitted calls and stop hooks settle under their own budgets, and lets children start and close under a parent. Its `observe` package gives each container its own logger, counters and health, including parts and children.
 
 `make lint` checks direct imports in Workbench. The Notes service host stays independent of the window and Lua. The library may use Glimmer but does not import the demo.
 
@@ -15,8 +15,8 @@ Glimmer v0.48.0's `inject/v2` describes an application as modules in containers,
 - `Row` names an instance and the module that supplies it. `InFile` supplies notes from a journal file; `FromServer` supplies them from a server. `TimingModule` supplies the timeout function used by providers and plan inspection.
 - `Start` validates row names and modules, checks local `InFile` rows for distinct underlying files (`os.SameFile`) before locking their descriptors exclusively, and runs a root container and one child for each row. Structural placement, file-conflict and handle-open errors fail `Start` after releasing partial resources; ordinary file open and journal parse errors remain visible as failed row health while sibling instances continue.
 - `Stop` closes one child. `Restart` serializes per instance, stops the existing child first, preserves stop failures without starting a replacement, and reacquires file ownership before repairing or starting a local replacement.
-- `Close` initiates one shared shutdown where each caller waits independently up to its context or close deadline without blocking behind another caller. Containers, admitted calls and stores settle once before the observer closes.
-- Journal startup checks raw UTF-8, LF/CRLF framing, bare carriage returns and exact case-sensitive JSON keys and bounds before truncating a clean unterminated tail; invalid framing or fields fail without truncation or partial publication. Writes serialize outside the reader lock and poison further appends after an uncertain write or sync until reopen; reads return copied lists and honor `Changes` cancellation and wait expiry during sync.
+- `Close` initiates one shared shutdown where each caller waits independently up to its context or close deadline without blocking behind another caller. Containers, admitted calls and stores settle once, preserving final stop errors and observed overruns before the observer closes.
+- Journal startup checks raw UTF-8, LF/CRLF framing, bare carriage returns and exact case-sensitive JSON keys and bounds before truncating a clean unterminated tail; invalid framing or fields fail without truncation or partial publication. Writes serialize without holding a mutex across disk I/O and poison further appends after an uncertain write or sync until reopen; reads return copied lists and let caller cancellation or an earlier deadline win during waits.
 - `Health` and `Metrics` read the observer for the instances.
 
 The demo's table, from `cmd/demo/main.go`:

@@ -12,7 +12,7 @@ Step 1 answers it with a demo app. The first real product, a much larger desktop
 
 | Part | Owns | Does not know |
 |---|---|---|
-| **Component host** | one private container and one private service registry per component instance; start, ready, stop, one deadline for shutdown | windows, extensions |
+| **Component host** | one private container and one private service registry per component instance; start, ready, stop, bounded shutdown observation and per-container cleanup budgets | windows, extensions |
 | **Workbench** | the window, left and right rail, panels, commands, focus, settings, loading and unloading extensions | what any extension is about |
 | **Extension** | its panels, commands and data | other extensions, except through what they export |
 | **Product** (`cmd/demo`) | which components and extensions are in it, and their settings | nothing is hidden from it: it is the one place that wires things together |
@@ -33,7 +33,7 @@ The registry at the end of this page is the starting point. Four things in it do
 - There are no separate grants. The product's table names, for each service a component takes from another instance, the instance that supplies it. Without that entry nothing outside the instance can be reached, so the entry is the grant.
 - If the provider of an optional link is missing, the plan shows that and the start goes on; a missing required one still stops everything (proof 13).
 
-**Shutdown.** The registry's `Close` and `Disable` wait without limit for calls and stop hooks. Here one deadline covers the whole shutdown, not each component. When it passes, shutdown returns an error naming what is still running. A store is never closed under a running call: its cleanup goes on in the background, still happens once, and the component is not reported as stopped before that. No replacement on the same store starts until then. A stop hook is not told the deadline: the host stops waiting for it, but cannot ask it to hurry.
+**Shutdown.** The registry's `Close` and `Disable` wait without limit for calls and stop hooks. Here `Close` bounds observation to the earlier of the caller's context and the container's `StopTimeout`, returning `ErrNotStopped` naming what is still running if work outlives that wait. Cleanup continues until admitted calls return and stop hooks finish once; each context-aware stop hook receives its own deadline from the earliest active stop bound, or its container's `StopTimeout` if an outer bound has already passed. A store is never closed under a running call, the container is not closed before cleanup settles, no replacement on the same store starts until then, and a later `Close` returns the settled stop result.
 
 **An answer that arrives during shutdown.** The registry drops it, also when it is a success, and returns the same error as for a call it never let in. Here the three cases are told apart:
 

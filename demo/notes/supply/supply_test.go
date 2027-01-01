@@ -52,6 +52,18 @@ func start(t *testing.T, rows ...supply.Row) *supply.Host {
 
 func file(t *testing.T) string { return filepath.Join(t.TempDir(), "notes") }
 
+type serveOutcome struct {
+	err      error
+	panicVal any
+}
+
+type serverStopDeps struct {
+	server *http.Server
+	host   *supply.Host
+	wg     *sync.WaitGroup
+	done   <-chan serveOutcome
+}
+
 // serve runs a server in this process.
 func serve(t *testing.T, listen, path string) (address string, stop func()) {
 	t.Helper()
@@ -59,14 +71,46 @@ func serve(t *testing.T, listen, path string) (address string, stop func()) {
 	listener := listenAddr(t, listen)
 	server := &http.Server{Handler: supply.Handler(supply.Of(host, "Server")), ReadHeaderTimeout: testHeaderTimeout}
 	var wg sync.WaitGroup
-	wg.Go(func() { _ = server.Serve(listener) })
-	stop = func() {
-		_ = server.Close()
-		wg.Wait()
-		_ = host.Close(context.Background())
-	}
+	done := startTestHTTPServer(&wg, server, listener)
+	stop = makeServerStop(t, serverStopDeps{server: server, host: host, wg: &wg, done: done})
 	t.Cleanup(stop)
 	return "http://" + listener.Addr().String(), stop
+}
+
+func startTestHTTPServer(wg *sync.WaitGroup, server *http.Server, listener net.Listener) <-chan serveOutcome {
+	done := make(chan serveOutcome, 1)
+	wg.Go(func() {
+		defer func() {
+			if v := recover(); v != nil {
+				done <- serveOutcome{panicVal: v}
+			}
+		}()
+		done <- serveOutcome{err: server.Serve(listener)}
+	})
+	return done
+}
+
+func makeServerStop(t *testing.T, d serverStopDeps) func() {
+	t.Helper()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			if err := d.server.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				t.Errorf("test server Close: %v", err)
+			}
+			d.wg.Wait()
+			out := <-d.done
+			if out.panicVal != nil {
+				t.Errorf("test server panicked: %v", out.panicVal)
+			}
+			if out.err != nil && !errors.Is(out.err, http.ErrServerClosed) {
+				t.Errorf("test server Serve: %v", out.err)
+			}
+			if err := d.host.Close(context.Background()); err != nil {
+				t.Errorf("test server host Close: %v", err)
+			}
+		})
+	}
 }
 
 func listenAddr(t *testing.T, addr string) net.Listener {
@@ -75,6 +119,7 @@ func listenAddr(t *testing.T, addr string) net.Listener {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(func() { _ = listener.Close() })
 	return listener
 }
 
@@ -122,11 +167,12 @@ func runBehaviorCase(t *testing.T, row supply.Row) {
 
 func assertStoppedBehavior(t *testing.T, service notes.Notes) {
 	t.Helper()
-	if _, err := service.List(t.Context()); !errors.Is(err, notes.ErrStopped) {
-		t.Fatalf("List after Stop = %v, want %v", err, notes.ErrStopped)
+	if list, err := service.List(t.Context()); !errors.Is(err, notes.ErrStopped) || list.At != 0 || len(list.Notes) != 0 {
+		t.Fatalf("List after Stop = (%+v, %v), want zero + %v", list, err, notes.ErrStopped)
 	}
-	if r := service.Write(t.Context(), notes.Request{Number: "1", Text: "late"}); r.Outcome != notes.Refused {
-		t.Fatalf("Write after Stop = %+v, want refused", r)
+	wantWrite := notes.Result{Outcome: notes.Refused, Reason: notes.ErrStopped.Error()}
+	if r := service.Write(t.Context(), notes.Request{Number: "1", Text: "late"}); r != wantWrite {
+		t.Fatalf("Write after Stop = %+v, want %+v", r, wantWrite)
 	}
 }
 
@@ -380,6 +426,22 @@ func testStructuralRowRejections(t *testing.T) {
 			}
 		})
 	}
+	t.Run("nonnil invalid module rejected before file open", testInvalidNonNilModuleRow)
+}
+
+func testInvalidNonNilModuleRow(t *testing.T) {
+	workPath := filepath.Join(t.TempDir(), "never-created.notes")
+	badMod := inject.NewModule("")
+	host, err := supply.Start(t.Context(), "test", nil,
+		supply.InFile("Work", workPath, ""),
+		supply.Row{Instance: "Broken", Module: badMod},
+	)
+	if host != nil || !errors.Is(err, supply.ErrInvalidRow) || !errors.Is(err, inject.ErrInvalidPart) || !strings.Contains(err.Error(), "Broken") {
+		t.Fatalf("Start() = (%v, %v), want ErrInvalidRow + ErrInvalidPart naming Broken", host, err)
+	}
+	if _, statErr := os.Stat(workPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("invalid module row opened %s before rejection: %v", workPath, statErr)
+	}
 }
 
 func testFailedHandleOpenCleanup(t *testing.T) {
@@ -420,8 +482,8 @@ func testRestartStopSentinel(t *testing.T) {
 	if builds != 1 {
 		t.Fatalf("replacement built %d times after stop failure, want 1", builds)
 	}
-	if _, listErr := supply.Of(host, "Work").List(t.Context()); !errors.Is(listErr, notes.ErrStopped) {
-		t.Fatalf("List after failed Restart = %v, want %v", listErr, notes.ErrStopped)
+	if list, listErr := supply.Of(host, "Work").List(t.Context()); !errors.Is(listErr, notes.ErrStopped) || list.At != 0 || len(list.Notes) != 0 {
+		t.Fatalf("List after failed Restart = (%+v, %v), want zero + %v", list, listErr, notes.ErrStopped)
 	}
 }
 
@@ -443,8 +505,8 @@ func testUnreadableWorkPathWithHealthyPeers(t *testing.T) {
 	if workView.State != observe.Failed || !strings.Contains(workView.Reason, workPath) {
 		t.Fatalf("Work health = %+v, want failed naming %s", workView, workPath)
 	}
-	if _, err := supply.Of(host, "Work").List(t.Context()); !errors.Is(err, notes.ErrStopped) {
-		t.Fatalf("Work List = %v, want %v", err, notes.ErrStopped)
+	if list, err := supply.Of(host, "Work").List(t.Context()); !errors.Is(err, notes.ErrStopped) || list.At != 0 || len(list.Notes) != 0 {
+		t.Fatalf("Work List = (%+v, %v), want zero + %v", list, err, notes.ErrStopped)
 	}
 	assertPeerUsable(t, host, peerProbe{instance: "Home", text: "home note"})
 	assertPeerUsable(t, host, peerProbe{instance: "Shared", text: "shared note"})
@@ -453,12 +515,14 @@ func testUnreadableWorkPathWithHealthyPeers(t *testing.T) {
 func assertPeerUsable(t *testing.T, host *supply.Host, probe peerProbe) {
 	t.Helper()
 	svc := supply.Of(host, probe.instance)
-	if r := svc.Write(t.Context(), notes.Request{Number: rand.Text(), Text: probe.text}); r.Outcome != notes.Accepted {
-		t.Fatalf("%s Write = %+v, want accepted", probe.instance, r)
+	wantNote := notes.Note{ID: "NOTE-1", Text: probe.text}
+	wantRes := notes.Result{Outcome: notes.Accepted, Note: wantNote}
+	if r := svc.Write(t.Context(), notes.Request{Number: rand.Text(), Text: probe.text}); r != wantRes {
+		t.Fatalf("%s Write = %+v, want %+v", probe.instance, r, wantRes)
 	}
 	list, err := svc.List(t.Context())
-	if err != nil || len(list.Notes) != 1 || list.Notes[0].Text != probe.text {
-		t.Fatalf("%s List = %+v, %v", probe.instance, list, err)
+	if err != nil || list.At != 1 || !slices.Equal(list.Notes, []notes.Note{wantNote}) {
+		t.Fatalf("%s List = (%+v, %v), want [%+v] at 1", probe.instance, list, err, wantNote)
 	}
 	assertHealth(t, supply.Health(host, probe.instance), observe.Ready)
 }
@@ -478,7 +542,9 @@ func testLocalAliasMatrix(t *testing.T) {
 			t.Run(name, func(t *testing.T) { runPairAliasCase(t, pair, kind) })
 		}
 	}
-	t.Run("all-three-same", func(t *testing.T) { runTripleAliasCase(t) })
+	for _, kind := range kinds {
+		t.Run("all-three-"+kind, func(t *testing.T) { runTripleAliasCase(t, kind) })
+	}
 }
 
 type pairAliasFixture struct {
@@ -495,7 +561,7 @@ func buildPairAliasFixture(t *testing.T, pair [2]string, kind string) pairAliasF
 	writeFile(t, basePath, seedPrefix)
 	writeFile(t, otherPath, seedPrefix)
 	paths := map[string]string{"Work": otherPath, "Home": otherPath, "Shared": otherPath}
-	paths[pair[0]], paths[pair[1]] = basePath, createAlias(t, basePath, kind)
+	paths[pair[0]], paths[pair[1]] = basePath, createAlias(t, basePath, aliasSpec{kind: kind, tag: "b"})
 	return pairAliasFixture{
 		basePath:  basePath,
 		otherPath: otherPath,
@@ -510,24 +576,37 @@ func buildPairAliasFixture(t *testing.T, pair [2]string, kind string) pairAliasF
 func runPairAliasCase(t *testing.T, pair [2]string, kind string) {
 	t.Helper()
 	fix := buildPairAliasFixture(t, pair, kind)
-	_, err := supply.Start(t.Context(), "test", nil, fix.rows...)
-	assertConflictUnchanged(t, err, conflictExpectation{wantRow: pair[0], path: fix.basePath, wantBytes: []byte(seedPrefix)})
+	host, err := supply.Start(t.Context(), "test", nil, fix.rows...)
+	if host != nil {
+		t.Fatalf("Start returned non-nil host on alias")
+	}
+	assertConflictUnchanged(t, err, conflictExpectation{
+		wantRows:  []string{pair[0], pair[1]},
+		path:      fix.basePath,
+		wantBytes: []byte(seedPrefix),
+	})
 	assertFileUnchanged(t, fix.otherPath, []byte(seedPrefix))
 }
 
-func runTripleAliasCase(t *testing.T) {
+func runTripleAliasCase(t *testing.T, kind string) {
 	t.Helper()
-	dir := t.TempDir()
-	basePath := filepath.Join(dir, "all.notes")
+	basePath := filepath.Join(t.TempDir(), "all.notes")
 	writeFile(t, basePath, seedPrefix)
-	symPath := createAlias(t, basePath, "symlink")
-	hardPath := createAlias(t, basePath, "hardlink")
-	_, err := supply.Start(t.Context(), "test", nil,
+	homePath := createAlias(t, basePath, aliasSpec{kind: kind, tag: "home"})
+	sharedPath := createAlias(t, basePath, aliasSpec{kind: kind, tag: "shared"})
+	host, err := supply.Start(t.Context(), "test", nil,
 		supply.InFile("Work", basePath, ""),
-		supply.InFile("Home", symPath, ""),
-		supply.InFile("Shared", hardPath, ""),
+		supply.InFile("Home", homePath, ""),
+		supply.InFile("Shared", sharedPath, ""),
 	)
-	assertConflictUnchanged(t, err, conflictExpectation{wantRow: "Work", path: basePath, wantBytes: []byte(seedPrefix)})
+	if host != nil {
+		t.Fatalf("Start returned non-nil host on triple alias")
+	}
+	assertConflictUnchanged(t, err, conflictExpectation{
+		wantRows:  []string{"Work", "Home"},
+		path:      basePath,
+		wantBytes: []byte(seedPrefix),
+	})
 }
 
 func testExternalLockOnDistinctFiles(t *testing.T) {
@@ -536,16 +615,28 @@ func testExternalLockOnDistinctFiles(t *testing.T) {
 	writeFile(t, workPath, seedPrefix)
 	writeFile(t, homePath, seedPrefix)
 	holder := openLockedHolder(t, homePath)
-	_, startErr := supply.Start(t.Context(), "test", nil,
-		supply.InFile("Work", workPath, ""),
-		supply.InFile("Home", homePath, ""),
-	)
-	assertConflictUnchanged(t, startErr, conflictExpectation{wantRow: "Home", path: homePath, wantBytes: []byte(seedPrefix)})
-	assertFileUnchanged(t, workPath, []byte(seedPrefix))
+	assertDistinctExternalLockRejected(t, workPath, homePath)
 	if err := holder.Close(); err != nil {
 		t.Fatalf("close holder: %v", err)
 	}
 	verifyDistinctRecoveryAfterRelease(t, workPath, homePath)
+}
+
+func assertDistinctExternalLockRejected(t *testing.T, workPath, homePath string) {
+	t.Helper()
+	host, startErr := supply.Start(t.Context(), "test", nil,
+		supply.InFile("Work", workPath, ""),
+		supply.InFile("Home", homePath, ""),
+	)
+	if host != nil {
+		t.Fatalf("Start returned non-nil host on external lock")
+	}
+	assertConflictUnchanged(t, startErr, conflictExpectation{
+		wantRows:  []string{"Home"},
+		path:      homePath,
+		wantBytes: []byte(seedPrefix),
+	})
+	assertFileUnchanged(t, workPath, []byte(seedPrefix))
 }
 
 func openLockedHolder(t *testing.T, path string) *os.File {
@@ -554,8 +645,8 @@ func openLockedHolder(t *testing.T, path string) *os.File {
 	if err != nil {
 		t.Fatalf("open holder: %v", err)
 	}
+	t.Cleanup(func() { _ = holder.Close() })
 	if err := fileowner.Lock(holder); err != nil {
-		_ = holder.Close()
 		t.Fatalf("lock holder: %v", err)
 	}
 	return holder
@@ -623,8 +714,8 @@ func runRestartAliasCase(t *testing.T, kind string) {
 	dir := t.TempDir()
 	workPath, homePath := filepath.Join(dir, "work.notes"), filepath.Join(dir, "home.notes")
 	host := start(t, supply.InFile("Work", workPath, ""), supply.InFile("Home", homePath, ""))
-	if r := supply.Of(host, "Home").Write(t.Context(), notes.Request{Number: "A", Text: "tea"}); r.Outcome != notes.Accepted {
-		t.Fatalf("seed Home = %+v", r)
+	if r := supply.Of(host, "Home").Write(t.Context(), notes.Request{Number: "A", Text: "tea"}); r != (notes.Result{Outcome: notes.Accepted, Note: notes.Note{ID: "NOTE-1", Text: "tea"}}) {
+		t.Fatalf("seed Home = %+v, want accepted NOTE-1 tea", r)
 	}
 	snap := fileSnapshot{path: homePath, bytes: readBytes(t, homePath)}
 	if err := host.Stop(t.Context(), "Work"); err != nil {
@@ -636,14 +727,15 @@ func runRestartAliasCase(t *testing.T, kind string) {
 
 func assertRestartAliasRefused(t *testing.T, host *supply.Host, home fileSnapshot) {
 	t.Helper()
-	if err := host.Restart(t.Context(), "Work"); !errors.Is(err, supply.ErrFileConflict) || !strings.Contains(err.Error(), "Work") {
-		t.Fatalf("Restart err = %v, want ErrFileConflict naming Work", err)
+	if err := host.Restart(t.Context(), "Work"); !errors.Is(err, supply.ErrFileConflict) || !strings.Contains(err.Error(), "Work") || !strings.Contains(err.Error(), "Home") {
+		t.Fatalf("Restart err = %v, want ErrFileConflict naming Work and Home", err)
 	}
-	if _, listErr := supply.Of(host, "Work").List(t.Context()); !errors.Is(listErr, notes.ErrStopped) {
-		t.Fatalf("Work List after refused Restart = %v, want %v", listErr, notes.ErrStopped)
+	if list, listErr := supply.Of(host, "Work").List(t.Context()); !errors.Is(listErr, notes.ErrStopped) || list.At != 0 || len(list.Notes) != 0 {
+		t.Fatalf("Work List after refused Restart = (%+v, %v), want zero + %v", list, listErr, notes.ErrStopped)
 	}
-	if res := supply.Of(host, "Work").Write(t.Context(), notes.Request{Number: "B", Text: "no"}); res.Outcome != notes.Refused {
-		t.Fatalf("Work Write after refused Restart = %+v, want refused", res)
+	wantWrite := notes.Result{Outcome: notes.Refused, Reason: notes.ErrStopped.Error()}
+	if res := supply.Of(host, "Work").Write(t.Context(), notes.Request{Number: "B", Text: "no"}); res != wantWrite {
+		t.Fatalf("Work Write after refused Restart = %+v, want %+v", res, wantWrite)
 	}
 	assertHealth(t, supply.Health(host, "Work"), observe.Unknown)
 	assertHealth(t, supply.Health(host, "Home"), observe.Ready)
@@ -667,16 +759,37 @@ func repointPath(t *testing.T, dst string, spec linkSpec) {
 	}
 }
 
+type expectedJournalState struct {
+	notes   []notes.Note
+	changes []notes.Change
+}
+
 // loom:tc LDT-065-REQ#TC-30a
 func TestJournalRetainedLegacyFixture(t *testing.T) {
 	copyPath := copyLegacyFixture(t)
 	host := start(t, supply.InFile("Work", copyPath, ""))
 	svc := supply.Of(host, "Work")
-	wantNotes := []notes.Note{{ID: "NOTE-1", Text: "milk"}}
-	if list, err := svc.List(t.Context()); err != nil || list.At != 2 || !slices.Equal(list.Notes, wantNotes) {
-		t.Fatalf("fixture List = %+v, %v; want %+v at 2", list, err, wantNotes)
+	want := expectedJournalState{
+		notes: []notes.Note{{ID: "NOTE-1", Text: "milk"}},
+		changes: []notes.Change{
+			{At: 1, Note: notes.Note{ID: "NOTE-1", Text: "tea"}},
+			{At: 2, Note: notes.Note{ID: "NOTE-1", Text: "milk"}},
+		},
 	}
-	assertLegacyFixtureReplays(t, svc, wantNotes)
+	assertListAndChanges(t, svc, want)
+	assertLegacyFixtureReplays(t, svc, want)
+}
+
+func assertListAndChanges(t *testing.T, svc notes.Notes, want expectedJournalState) {
+	t.Helper()
+	list, err := svc.List(t.Context())
+	if err != nil || list.At != notes.Position(len(want.changes)) || !slices.Equal(list.Notes, want.notes) {
+		t.Fatalf("List = (%+v, %v); want %+v at %d", list, err, want.notes, len(want.changes))
+	}
+	changes, err := svc.Changes(t.Context(), 0, 0)
+	if err != nil || !slices.Equal(changes, want.changes) {
+		t.Fatalf("Changes(0, 0) = (%+v, %v); want %+v", changes, err, want.changes)
+	}
 }
 
 func copyLegacyFixture(t *testing.T) string {
@@ -689,7 +802,7 @@ func copyLegacyFixture(t *testing.T) string {
 	return copyPath
 }
 
-func assertLegacyFixtureReplays(t *testing.T, svc notes.Notes, wantNotes []notes.Note) {
+func assertLegacyFixtureReplays(t *testing.T, svc notes.Notes, want expectedJournalState) {
 	t.Helper()
 	if r := svc.Write(t.Context(), notes.Request{Number: "A", Text: "tea"}); r != (notes.Result{Outcome: notes.Accepted, Note: notes.Note{ID: "NOTE-1", Text: "tea"}}) {
 		t.Fatalf("replay A = %+v", r)
@@ -697,9 +810,7 @@ func assertLegacyFixtureReplays(t *testing.T, svc notes.Notes, wantNotes []notes
 	if r := svc.Write(t.Context(), notes.Request{Number: "B", ID: "NOTE-1", Text: "milk"}); r != (notes.Result{Outcome: notes.Accepted, Note: notes.Note{ID: "NOTE-1", Text: "milk"}}) {
 		t.Fatalf("replay B = %+v", r)
 	}
-	if after, err := svc.List(t.Context()); err != nil || after.At != 2 || !slices.Equal(after.Notes, wantNotes) {
-		t.Fatalf("List after replay = %+v, %v", after, err)
-	}
+	assertListAndChanges(t, svc, want)
 }
 
 type journalCase struct {
@@ -822,76 +933,156 @@ func assertJournalLine2Rejected(t *testing.T, raw []byte, wantKey string) {
 	if wantKey != "" && !strings.Contains(view.Reason, wantKey) {
 		t.Fatalf("reason %q must name offending key %q", view.Reason, wantKey)
 	}
-	if _, err := supply.Of(host, "Work").List(t.Context()); !errors.Is(err, notes.ErrStopped) {
-		t.Fatalf("failed journal published list: %v", err)
+	if list, err := supply.Of(host, "Work").List(t.Context()); !errors.Is(err, notes.ErrStopped) || list.At != 0 || len(list.Notes) != 0 {
+		t.Fatalf("failed journal published list: (%+v, %v)", list, err)
 	}
 	assertFileUnchanged(t, path, raw)
 }
 
-func testJournalPositiveMatrix(t *testing.T) {
-	t.Run("CRLF extra members escaped CR and ID ignored on replay", testCRLFAndOptionalIDReplay)
-	t.Run("max boundary lengths and null optional ID", testJournalMaxBoundsAndNullID)
-	t.Run("valid U+FFFD preserved in both text fields", testJournalValidReplacementRune)
+type positiveJournalCase struct {
+	name       string
+	prefix     string
+	wantNote2  notes.Note
+	replayReq  notes.Request
+	wantReplay notes.Note
 }
 
-func testCRLFAndOptionalIDReplay(t *testing.T) {
+func testJournalPositiveMatrix(t *testing.T) {
+	t.Run("independent at-limit field bounds on line 2", func(t *testing.T) {
+		runPositiveJournalCases(t, positiveBoundCases())
+	})
+	t.Run("independent optional request.id forms on line 2", func(t *testing.T) {
+		runPositiveJournalCases(t, positiveOptionalIDCases())
+	})
+	t.Run("independent framing aliases additions and UTF-8 on line 2", func(t *testing.T) {
+		runPositiveJournalCases(t, positiveFramingAndAliasCases())
+	})
+}
+
+func runPositiveJournalCases(t *testing.T, cases []positiveJournalCase) {
+	t.Helper()
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) { assertPositiveJournalCase(t, tc) })
+	}
+}
+
+func assertPositiveJournalCase(t *testing.T, tc positiveJournalCase) {
+	t.Helper()
 	path := file(t)
-	line2 := `{"extra":1,"Request":{"number":"X"},"request":{"number":"B","Number":"X","ID":"NOTE-1","text":"mi\rlk","Text":"X","added":true},"Note":{},"note":{"id":"NOTE-2","ID":"X","text":"mi\rlk","Text":"X"}}`
-	writeFile(t, path, seedValidLine+"\r\n"+line2+"\r\n"+seedTail)
+	writeFile(t, path, tc.prefix+seedTail)
 	host := start(t, supply.InFile("Work", path, ""))
 	svc := supply.Of(host, "Work")
-	assertFinalNotes(t, svc, []notes.Note{{ID: "NOTE-1", Text: "tea"}, {ID: "NOTE-2", Text: "mi\rlk"}})
-	if res := svc.Write(t.Context(), notes.Request{Number: "B", Text: "mi\rlk"}); res != (notes.Result{Outcome: notes.Accepted, Note: notes.Note{ID: "NOTE-2", Text: "mi\rlk"}}) {
-		t.Fatalf("replay B without ID = %+v, want accepted NOTE-2", res)
+	want := expectedJournalState{
+		notes: []notes.Note{{ID: "NOTE-1", Text: "tea"}, tc.wantNote2},
+		changes: []notes.Change{
+			{At: 1, Note: notes.Note{ID: "NOTE-1", Text: "tea"}},
+			{At: 2, Note: tc.wantNote2},
+		},
 	}
-	assertFileUnchanged(t, path, []byte(seedValidLine+"\r\n"+line2+"\r\n"))
+	assertListAndChanges(t, svc, want)
+	wantRes := notes.Result{Outcome: notes.Accepted, Note: tc.wantReplay}
+	if res := svc.Write(t.Context(), tc.replayReq); res != wantRes {
+		t.Fatalf("replay %+v = %+v, want %+v", tc.replayReq, res, wantRes)
+	}
+	assertListAndChanges(t, svc, want)
+	assertFileUnchanged(t, path, []byte(tc.prefix))
 }
 
-func testJournalMaxBoundsAndNullID(t *testing.T) {
-	path := file(t)
+type positiveExpect struct {
+	req  notes.Request
+	note notes.Note
+}
+
+func lfPositive(name, line2 string, exp positiveExpect) positiveJournalCase {
+	return positiveJournalCase{
+		name:       name,
+		prefix:     seedValidLine + "\n" + line2 + "\n",
+		wantNote2:  exp.note,
+		replayReq:  exp.req,
+		wantReplay: exp.note,
+	}
+}
+
+func positiveBoundCases() []positiveJournalCase {
 	maxName := strings.Repeat("a", maxNameBytes)
 	maxText := strings.Repeat("b", notes.MaxText)
-	writeFile(t, path, maxBoundsJournal(maxName, maxText))
-	host := start(t, supply.InFile("Work", path, ""))
-	assertFinalNotes(t, supply.Of(host, "Work"), []notes.Note{{ID: maxName, Text: maxText}, {ID: "NOTE-2", Text: "ok"}})
+	milk := notes.Note{ID: "NOTE-2", Text: "milk"}
+	return []positiveJournalCase{
+		lfPositive("request.number at 128 bytes", `{"request":{"number":"`+maxName+`","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`, positiveExpect{req: notes.Request{Number: maxName, Text: "milk"}, note: milk}),
+		lfPositive("request.id at 128 bytes", `{"request":{"number":"B","id":"`+maxName+`","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`, positiveExpect{req: notes.Request{Number: "B", ID: maxName, Text: "milk"}, note: milk}),
+		lfPositive("request.text at 65536 bytes", `{"request":{"number":"B","text":"`+maxText+`"},"note":{"id":"NOTE-2","text":"milk"}}`, positiveExpect{req: notes.Request{Number: "B", Text: maxText}, note: milk}),
+		lfPositive("note.id at 128 bytes", `{"request":{"number":"B","text":"milk"},"note":{"id":"`+maxName+`","text":"milk"}}`, positiveExpect{req: notes.Request{Number: "B", Text: "milk"}, note: notes.Note{ID: maxName, Text: "milk"}}),
+		lfPositive("note.text at 65536 bytes", `{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":"`+maxText+`"}}`, positiveExpect{req: notes.Request{Number: "B", Text: "milk"}, note: notes.Note{ID: "NOTE-2", Text: maxText}}),
+	}
 }
 
-func maxBoundsJournal(maxName, maxText string) string {
-	line1 := `{"request":{"number":"` + maxName + `","id":null,"text":"` + maxText + `"},"note":{"id":"` + maxName + `","text":"` + maxText + `"}}` + "\n"
-	line2 := `{"request":{"number":"B","id":"","text":"ok"},"note":{"id":"NOTE-2","text":"ok"}}` + "\n"
-	return line1 + line2
+func positiveOptionalIDCases() []positiveJournalCase {
+	exp := positiveExpect{req: notes.Request{Number: "B", Text: "milk"}, note: notes.Note{ID: "NOTE-2", Text: "milk"}}
+	return []positiveJournalCase{
+		lfPositive("omitted request.id", `{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`, exp),
+		lfPositive("null request.id", `{"request":{"number":"B","id":null,"text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`, exp),
+		lfPositive("empty request.id", `{"request":{"number":"B","id":"","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}`, exp),
+	}
 }
 
-func testJournalValidReplacementRune(t *testing.T) {
-	path := file(t)
-	text := "mi\xef\xbf\xbdlk"
-	line2 := `{"request":{"number":"B","text":"` + text + `"},"note":{"id":"NOTE-2","text":"` + text + `"}}`
-	writeFile(t, path, seedValidLine+"\n"+line2+"\n"+seedTail)
-	host := start(t, supply.InFile("Work", path, ""))
-	assertFinalNotes(t, supply.Of(host, "Work"), []notes.Note{{ID: "NOTE-1", Text: "tea"}, {ID: "NOTE-2", Text: text}})
+func positiveFramingAndAliasCases() []positiveJournalCase {
+	exp := positiveExpect{req: notes.Request{Number: "B", Text: "milk"}, note: notes.Note{ID: "NOTE-2", Text: "milk"}}
+	return []positiveJournalCase{
+		{
+			name:       "CRLF line endings",
+			prefix:     seedValidLine + "\r\n" + `{"request":{"number":"B","text":"milk"},"note":{"id":"NOTE-2","text":"milk"}}` + "\r\n",
+			wantNote2:  exp.note,
+			replayReq:  exp.req,
+			wantReplay: exp.note,
+		},
+		lfPositive("escaped CR in text", `{"request":{"number":"B","text":"mi\rlk"},"note":{"id":"NOTE-2","text":"mi\rlk"}}`, positiveExpect{req: notes.Request{Number: "B", Text: "mi\rlk"}, note: notes.Note{ID: "NOTE-2", Text: "mi\rlk"}}),
+		lfPositive("uppercase ID alias ignored on replay", `{"request":{"number":"B","text":"milk","ID":"NOTE-1"},"note":{"id":"NOTE-2","text":"milk"}}`, exp),
+		lfPositive("unrelated additions at each level", `{"extra":1,"request":{"number":"B","text":"milk","added":true},"note":{"id":"NOTE-2","text":"milk","meta":"x"}}`, exp),
+		lfPositive("conflicting case variants beside exact keys", `{"Request":{"number":"X"},"request":{"number":"B","Number":"X","text":"milk","Text":"X"},"Note":{"id":"X"},"note":{"id":"NOTE-2","ID":"X","text":"milk","Text":"X"}}`, exp),
+		lfPositive("valid U+FFFD preserved in both text fields", `{"request":{"number":"B","text":"mi`+"\xef\xbf\xbd"+`lk"},"note":{"id":"NOTE-2","text":"mi`+"\xef\xbf\xbd"+`lk"}}`, positiveExpect{req: notes.Request{Number: "B", Text: "mi\xef\xbf\xbdlk"}, note: notes.Note{ID: "NOTE-2", Text: "mi\xef\xbf\xbdlk"}}),
+	}
 }
 
-func createAlias(t *testing.T, target, kind string) string {
+type aliasSpec struct {
+	kind string
+	tag  string
+}
+
+func createAlias(t *testing.T, target string, spec aliasSpec) string {
 	t.Helper()
 	dir := filepath.Dir(target)
-	switch kind {
+	switch spec.kind {
 	case "identical":
 		return target
 	case "dot":
-		return filepath.Join(dir, ".", filepath.Base(target))
+		return buildDotAlias(t, target, spec.tag)
 	case "symlink":
-		p := filepath.Join(dir, "sym-"+filepath.Base(target))
+		p := filepath.Join(dir, "sym-"+spec.tag+"-"+filepath.Base(target))
 		if err := os.Symlink(target, p); err != nil {
 			t.Fatalf("symlink: %v", err)
 		}
 		return p
 	default:
-		p := filepath.Join(dir, "hard-"+filepath.Base(target))
+		p := filepath.Join(dir, "hard-"+spec.tag+"-"+filepath.Base(target))
 		if err := os.Link(target, p); err != nil {
 			t.Fatalf("hard link: %v", err)
 		}
 		return p
 	}
+}
+
+func buildDotAlias(t *testing.T, target, tag string) string {
+	t.Helper()
+	sep := string(os.PathSeparator)
+	dot := "." + sep
+	if tag == "shared" {
+		dot = "." + sep + "." + sep
+	}
+	alias := filepath.Dir(target) + sep + dot + filepath.Base(target)
+	if alias == target || !strings.Contains(alias, sep+"."+sep) {
+		t.Fatalf("dot alias %q was cleaned to %q", alias, target)
+	}
+	return alias
 }
 
 func writeFile(t *testing.T, path, content string) {
@@ -918,15 +1109,20 @@ func assertFileUnchanged(t *testing.T, path string, want []byte) {
 }
 
 type conflictExpectation struct {
-	wantRow   string
+	wantRows  []string
 	path      string
 	wantBytes []byte
 }
 
 func assertConflictUnchanged(t *testing.T, err error, want conflictExpectation) {
 	t.Helper()
-	if !errors.Is(err, supply.ErrFileConflict) || !strings.Contains(err.Error(), want.wantRow) {
-		t.Fatalf("Start err = %v, want ErrFileConflict naming %q", err, want.wantRow)
+	if !errors.Is(err, supply.ErrFileConflict) {
+		t.Fatalf("Start err = %v, want %v", err, supply.ErrFileConflict)
+	}
+	for _, row := range want.wantRows {
+		if !strings.Contains(err.Error(), row) {
+			t.Fatalf("Start err %q missing instance %q", err.Error(), row)
+		}
 	}
 	assertFileUnchanged(t, want.path, want.wantBytes)
 }

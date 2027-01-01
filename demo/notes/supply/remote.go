@@ -77,6 +77,15 @@ func answer(w http.ResponseWriter, value any, err error) {
 	}
 }
 
+type httpDoer interface {
+	Do(*http.Request) (*http.Response, error)
+	CloseIdleConnections()
+}
+
+func newRemoteHTTPClient() httpDoer {
+	return &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
+}
+
 // FromServer is the row of an instance whose notes are on the server at address, an
 // http or https URL. The client looks for the server at least once every interval.
 func FromServer(instance, address, why string, every time.Duration) Row {
@@ -87,6 +96,7 @@ func FromServer(instance, address, why string, every time.Duration) Row {
 				every:   every,
 				health:  health,
 				timeout: timeout,
+				http:    newRemoteHTTPClient(),
 			})
 		}, inject.Note(cmp.Or(why, remoteDefaultReason))),
 		inject.Offers[notes.Notes](),
@@ -98,6 +108,7 @@ type clientOptions struct {
 	every   time.Duration
 	health  *observe.Health
 	timeout timeoutFunc
+	http    httpDoer
 }
 
 func newClient(opts clientOptions) (notes.Notes, error) {
@@ -107,15 +118,17 @@ func newClient(opts clientOptions) (notes.Notes, error) {
 	if opts.timeout == nil {
 		return nil, fmt.Errorf("new client: timeout: %w", ErrNilComponent)
 	}
+	if opts.http == nil {
+		return nil, fmt.Errorf("new client: http client: %w", ErrNilComponent)
+	}
 	connection := opts.health.Part(connectionPartName, false)
 	connection.Expect(healthExpectFactor*opts.every + answerTime)
-	httpClient := &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}}
 	return &client{
 		every: opts.every,
 		rpc: &remoteRPC{
 			address:    opts.address,
 			connection: connection,
-			http:       httpClient,
+			http:       opts.http,
 			timeout:    opts.timeout,
 		},
 	}, nil
@@ -227,7 +240,7 @@ type askRequest struct {
 type remoteRPC struct {
 	address    string
 	connection *observe.Health
-	http       *http.Client
+	http       httpDoer
 	timeout    timeoutFunc
 }
 

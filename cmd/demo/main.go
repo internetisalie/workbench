@@ -186,10 +186,10 @@ func planWindow(app *inject.Container) *inject.Plan {
 func writePlanOutput(out io.Writer, text string) error {
 	n, err := io.WriteString(out, text)
 	if err != nil {
-		return fmt.Errorf("write plan: %w; check the output destination and run inspect again", err)
+		return fmt.Errorf("write plan: %w; check the output destination and run demo -plan again", err)
 	}
 	if n != len(text) {
-		return fmt.Errorf("write plan (%d/%d bytes): %w; check the output destination and run inspect again", n, len(text), io.ErrShortWrite)
+		return fmt.Errorf("write plan (%d/%d bytes): %w; check the output destination and run demo -plan again", n, len(text), io.ErrShortWrite)
 	}
 	return nil
 }

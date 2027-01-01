@@ -48,16 +48,28 @@ type Row struct {
 	local    *fileHandoff
 }
 
+type closeSettler interface {
+	Close(context.Context) error
+	State() inject.State
+}
+
+type rootOutcome struct {
+	err         error
+	cmdReturned bool
+	panicErr    error
+}
+
 type hostConfig struct {
 	name    string
 	log     slog.Handler
 	timeout timeoutFunc
 	lockFn  func(*os.File) error
+	newGate func() turnGate
 	rows    []Row
 }
 
 type instanceSlot struct {
-	mu       sync.Mutex
+	op       turnGate
 	row      Row
 	child    *inject.Container
 	handle   *inject.Handle[notes.Notes]
@@ -69,7 +81,7 @@ type hostCloser struct {
 	settled chan struct{}
 	rootWG  sync.WaitGroup
 	closeWG sync.WaitGroup
-	rootErr chan error
+	rootErr chan rootOutcome
 	closed  atomic.Bool
 	err     error
 }
@@ -81,46 +93,52 @@ func (c *hostCloser) startRoot(ctx context.Context, app *inject.Container) error
 	select {
 	case <-started:
 		return nil
-	case err := <-c.rootErr:
+	case res := <-c.rootErr:
 		c.rootWG.Wait()
-		return err
+		return errors.Join(res.err, res.panicErr)
 	}
 }
 
-func runHostRoot(ctx context.Context, app *inject.Container, started chan struct{}, out chan<- error) {
-	var runErr error
+func runHostRoot(ctx context.Context, app *inject.Container, started chan struct{}, out chan<- rootOutcome) {
+	var res rootOutcome
 	defer func() {
 		if v := recover(); v != nil {
-			runErr = fmt.Errorf("host root panicked: %v", v)
+			res.panicErr = fmt.Errorf("host root panicked: %v", v)
 		}
-		out <- runErr
+		out <- res
 	}()
-	runErr = app.Run(ctx, inject.Command{Name: hostCommandName, Run: func(cmdCtx context.Context) error {
+	res.err = app.Run(ctx, inject.Command{Name: hostCommandName, Run: func(cmdCtx context.Context) error {
 		close(started)
 		<-cmdCtx.Done()
+		res.cmdReturned = true
 		return nil
 	}})
 }
 
-func (c *hostCloser) begin(app *inject.Container, o *observe.Observer) {
+func (c *hostCloser) begin(app closeSettler, o *observe.Observer) {
 	c.once.Do(func() {
 		c.closed.Store(true)
 		c.closeWG.Go(func() { c.settle(app, o) })
 	})
 }
 
-func (c *hostCloser) settle(app *inject.Container, o *observe.Observer) {
+func (c *hostCloser) settle(app closeSettler, o *observe.Observer) {
 	defer close(c.settled)
 	defer func() {
 		if v := recover(); v != nil {
 			c.err = errors.Join(c.err, fmt.Errorf("host close panicked: %v", v))
 		}
 	}()
-	closeErr := settleContainerClose(app)
-	runErr := <-c.rootErr
+	finalErr, overrunErr := settleContainerClose(app)
+	root := <-c.rootErr
 	c.rootWG.Wait()
 	obsErr := o.Close(context.Background())
-	c.err = joinCloseErrors(closeErr, runErr, obsErr)
+	c.err = combineCloseErrors(closeOutcomes{
+		finalErr:   finalErr,
+		overrunErr: overrunErr,
+		obsErr:     obsErr,
+		root:       root,
+	})
 }
 
 func (c *hostCloser) wait(ctx context.Context, name string, timeout timeoutFunc) error {
@@ -163,6 +181,7 @@ func Start(ctx context.Context, name string, log slog.Handler, rows ...Row) (*Ho
 		log:     log,
 		timeout: context.WithTimeout,
 		lockFn:  fileowner.Lock,
+		newGate: newTurnGate,
 		rows:    rows,
 	})
 }
@@ -197,6 +216,9 @@ func validateHostConfig(ctx context.Context, cfg hostConfig) error {
 	if cfg.lockFn == nil {
 		return fmt.Errorf("start host: locker: %w", ErrNilComponent)
 	}
+	if cfg.newGate == nil {
+		return fmt.Errorf("start host: gate: %w", ErrNilComponent)
+	}
 	return validateRows(cfg.rows)
 }
 
@@ -225,7 +247,7 @@ func validateOneRow(index int, row Row, seen map[string]struct{}) error {
 		return fmt.Errorf("instance %q: module is nil: %w", row.Instance, ErrInvalidRow)
 	}
 	if err := row.Module.Err(); err != nil {
-		return fmt.Errorf("instance %q: %w", row.Instance, err)
+		return fmt.Errorf("instance %q: %w: %w", row.Instance, ErrInvalidRow, err)
 	}
 	return nil
 }
@@ -332,13 +354,17 @@ func bootHostRoot(ctx context.Context, cfg hostConfig) (*Host, error) {
 	if err != nil {
 		return nil, errors.Join(err, o.Close(context.WithoutCancel(ctx)))
 	}
-	closer := &hostCloser{settled: make(chan struct{}), rootErr: make(chan error, 1)}
+	closer := &hostCloser{settled: make(chan struct{}), rootErr: make(chan rootOutcome, 1)}
 	if err := closer.startRoot(ctx, app); err != nil {
-		return nil, errors.Join(err, o.Close(context.WithoutCancel(ctx)))
+		var finalErr, overrunErr error
+		if errors.Is(err, inject.ErrNotStopped) {
+			finalErr, overrunErr = settleContainerClose(app)
+		}
+		return nil, errors.Join(err, finalErr, overrunErr, o.Close(context.WithoutCancel(ctx)))
 	}
 	slots := make(map[string]*instanceSlot, len(cfg.rows))
 	for i := range cfg.rows {
-		slots[cfg.rows[i].Instance] = &instanceSlot{row: cfg.rows[i]}
+		slots[cfg.rows[i].Instance] = &instanceSlot{op: cfg.newGate(), row: cfg.rows[i]}
 	}
 	return &Host{o: o, app: app, timeout: cfg.timeout, lockFn: cfg.lockFn, closing: closer, slots: slots}, nil
 }
@@ -373,14 +399,14 @@ func startRowChild(ctx context.Context, h *Host, slot *instanceSlot, prep *prepa
 		}
 		return fmt.Errorf("start instance %q: %w", slot.row.Instance, err)
 	}
-	return openAndPublishSlot(ctx, h, publishSlot{slot: slot, child: child, prep: prep})
+	return openAndPublishSlot(h, publishSlot{slot: slot, child: child, prep: prep})
 }
 
-func openAndPublishSlot(ctx context.Context, h *Host, pub publishSlot) error {
+func openAndPublishSlot(h *Host, pub publishSlot) error {
 	handle, err := inject.Open[notes.Notes](pub.child)
 	if err != nil {
-		closeErr := pub.child.Close(context.WithoutCancel(ctx))
-		return errors.Join(fmt.Errorf("open instance %q handle: %w", pub.slot.row.Instance, err), closeErr)
+		finalErr, overrunErr := settleContainerClose(pub.child)
+		return errors.Join(fmt.Errorf("open instance %q handle: %w", pub.slot.row.Instance, err), finalErr, overrunErr)
 	}
 	h.mu.Lock()
 	pub.slot.child = pub.child
@@ -403,18 +429,23 @@ func hasFailedChild(app *inject.Container, instance string) bool {
 
 // Stop closes one instance.
 func (h *Host) Stop(ctx context.Context, instance string) error {
+	if ctx == nil {
+		return fmt.Errorf("stop %q: context: %w", instance, ErrNilComponent)
+	}
 	slot := lookupSlot(h, instance)
 	if slot == nil {
 		return fmt.Errorf("there is no running instance %q", instance)
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if err := slot.op.Acquire(ctx); err != nil {
+		return fmt.Errorf("stop %q: %w", instance, err)
+	}
+	defer slot.op.Release()
 	child := readSlotChild(h, slot)
 	if child == nil {
 		return fmt.Errorf("there is no running instance %q", instance)
 	}
-	err := child.Close(ctx)
-	if !errors.Is(err, inject.ErrNotStopped) {
+	settled, err := closeChildBounded(ctx, child)
+	if settled {
 		clearSlot(h, slot)
 	}
 	return err
@@ -422,12 +453,17 @@ func (h *Host) Stop(ctx context.Context, instance string) error {
 
 // Restart closes one instance and starts a replacement only after the previous child closes cleanly.
 func (h *Host) Restart(ctx context.Context, instance string) error {
+	if ctx == nil {
+		return fmt.Errorf("restart %q: context: %w", instance, ErrNilComponent)
+	}
 	slot := lookupSlot(h, instance)
 	if slot == nil {
 		return fmt.Errorf("there is no instance %q", instance)
 	}
-	slot.mu.Lock()
-	defer slot.mu.Unlock()
+	if err := slot.op.Acquire(ctx); err != nil {
+		return fmt.Errorf("restart %q: %w", instance, err)
+	}
+	defer slot.op.Release()
 	if h.closing.closed.Load() {
 		return fmt.Errorf("restart %q: host is closing: %w", instance, inject.ErrUnavailable)
 	}
@@ -442,8 +478,8 @@ func stopForRestart(ctx context.Context, h *Host, slot *instanceSlot) error {
 	if child == nil {
 		return nil
 	}
-	err := child.Close(ctx)
-	if !errors.Is(err, inject.ErrNotStopped) {
+	settled, err := closeChildBounded(ctx, child)
+	if settled {
 		clearSlot(h, slot)
 	}
 	if err != nil {
@@ -453,6 +489,9 @@ func stopForRestart(ctx context.Context, h *Host, slot *instanceSlot) error {
 }
 
 func startReplacement(ctx context.Context, h *Host, slot *instanceSlot) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("restart %q: %w", slot.row.Instance, err)
+	}
 	prep, err := prepareRestartLocal(h, slot)
 	if err != nil {
 		return err
@@ -465,7 +504,7 @@ func startReplacement(ctx context.Context, h *Host, slot *instanceSlot) error {
 	if err != nil {
 		return fmt.Errorf("restart %q: %w", slot.row.Instance, err)
 	}
-	return openAndPublishSlot(ctx, h, publishSlot{slot: slot, child: child, prep: prep})
+	return openAndPublishSlot(h, publishSlot{slot: slot, child: child, prep: prep})
 }
 
 func prepareRestartLocal(h *Host, slot *instanceSlot) (*preparedFile, error) {
@@ -539,20 +578,62 @@ func (h *Host) Close(ctx context.Context) error {
 	return h.closing.wait(ctx, h.app.Name(), h.timeout)
 }
 
-func settleContainerClose(app *inject.Container) error {
+func settleContainerClose(target closeSettler) (error, error) {
+	var overrunErr error
 	for {
-		err := app.Close(context.Background())
-		if app.State() != inject.StateClosing {
-			return err
+		err := target.Close(context.Background())
+		if !errors.Is(err, inject.ErrNotStopped) {
+			return err, overrunErr
+		}
+		if target.State() != inject.StateClosing {
+			finalErr := target.Close(context.Background())
+			if overrunErr == nil && !errors.Is(finalErr, inject.ErrNotStopped) {
+				overrunErr = err
+			}
+			return finalErr, overrunErr
+		}
+		if overrunErr == nil {
+			overrunErr = err
 		}
 	}
 }
 
-func joinCloseErrors(closeErr, runErr, obsErr error) error {
-	if closeErr != nil && runErr != nil && runErr.Error() == closeErr.Error() {
-		runErr = nil
+func closeChildBounded(ctx context.Context, child closeSettler) (bool, error) {
+	err := child.Close(ctx)
+	if !errors.Is(err, inject.ErrNotStopped) {
+		return true, err
 	}
-	return errors.Join(closeErr, runErr, obsErr)
+	if child.State() != inject.StateClosing {
+		finalErr := child.Close(context.Background())
+		if !errors.Is(finalErr, inject.ErrNotStopped) {
+			return true, errors.Join(finalErr, err)
+		}
+		return true, finalErr
+	}
+	return false, err
+}
+
+type closeOutcomes struct {
+	finalErr   error
+	overrunErr error
+	obsErr     error
+	root       rootOutcome
+}
+
+func combineCloseErrors(out closeOutcomes) error {
+	overrun := out.overrunErr
+	var rootExtra error
+	switch {
+	case !out.root.cmdReturned:
+		rootExtra = out.root.err
+	case errors.Is(out.root.err, inject.ErrNotStopped):
+		if overrun == nil {
+			overrun = out.root.err
+		}
+	case out.finalErr == nil:
+		rootExtra = out.root.err
+	}
+	return errors.Join(out.finalErr, overrun, rootExtra, out.root.panicErr, out.obsErr)
 }
 
 // Metrics returns the numbers, those of closed instances included.

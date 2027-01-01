@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"sync"
@@ -16,7 +17,12 @@ import (
 	"github.com/internetisalie/workbench/demo/notes/supply"
 )
 
-const testWaitLimit = 10 * time.Second
+const (
+	testWaitLimit        = 10 * time.Second
+	forcedCloseWait      = 2 * time.Second
+	clientRequestTimeout = 30 * time.Second
+	wantShutdownBudget   = 5 * time.Second
+)
 
 type waitHandle struct {
 	delay  time.Duration
@@ -212,7 +218,7 @@ func exerciseHeldShutdown(t *testing.T, wg *sync.WaitGroup, args heldServerArgs)
 	runCtx, cancelRun := context.WithCancel(t.Context())
 	defer cancelRun()
 	runDone := startHeldServerRun(runCtx, wg, args)
-	clientDone := startHeldHTTPRequest(wg, args.listener.Addr().String())
+	clientDone := startHeldHTTPRequest(t, wg, args.listener.Addr().String())
 	waitChannel(t, args.entered, "handler did not enter")
 	cancelRun()
 	expireShutdownWait(t, args.clock)
@@ -275,18 +281,23 @@ func gateHandler(next http.Handler, args heldServerArgs) http.Handler {
 	})
 }
 
-func startHeldHTTPRequest(wg *sync.WaitGroup, addr string) <-chan runOutcome {
+func startHeldHTTPRequest(t *testing.T, wg *sync.WaitGroup, addr string) <-chan runOutcome {
+	t.Helper()
+	reqCtx, cancelReq := context.WithTimeout(t.Context(), clientRequestTimeout)
+	t.Cleanup(cancelReq)
+	transport := &http.Transport{DisableKeepAlives: true}
+	t.Cleanup(transport.CloseIdleConnections)
 	done := make(chan runOutcome, 1)
 	wg.Go(func() {
 		defer recoverRunOutcome(done)
-		done <- runOutcome{err: doHeldHTTPRequest(addr)}
+		done <- runOutcome{err: doHeldHTTPRequest(reqCtx, transport, addr)}
 	})
 	return done
 }
 
-func doHeldHTTPRequest(addr string) error {
-	client := &http.Client{Timeout: testWaitLimit}
-	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://"+addr+"/notes", nil)
+func doHeldHTTPRequest(ctx context.Context, transport *http.Transport, addr string) error {
+	client := &http.Client{Transport: transport}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr+"/notes", nil)
 	if err != nil {
 		return err
 	}
@@ -326,8 +337,8 @@ func expireShutdownWait(t *testing.T, clock *fakeTimeout) {
 	defer cancel()
 	select {
 	case w := <-clock.waits:
-		if w.delay != serverShutdownTimeout {
-			t.Fatalf("shutdown delay = %v, want %v", w.delay, serverShutdownTimeout)
+		if w.delay != wantShutdownBudget {
+			t.Fatalf("shutdown delay = %v, want %v", w.delay, wantShutdownBudget)
 		}
 		w.expire()
 	case <-waitCtx.Done():
@@ -337,9 +348,27 @@ func expireShutdownWait(t *testing.T, clock *fakeTimeout) {
 
 func assertClientInterrupted(t *testing.T, clientDone <-chan runOutcome) {
 	t.Helper()
-	err := readRunOutcome(t, clientDone, "client connection was not forced closed on shutdown timeout")
-	if err == nil {
+	waitCtx, cancel := context.WithTimeout(t.Context(), forcedCloseWait)
+	defer cancel()
+	select {
+	case out := <-clientDone:
+		assertForcedCloseError(t, out)
+	case <-waitCtx.Done():
+		t.Fatal("client connection was not forced closed on shutdown timeout")
+	}
+}
+
+func assertForcedCloseError(t *testing.T, out runOutcome) {
+	t.Helper()
+	if out.panicVal != nil {
+		t.Fatalf("client request panicked: %v", out.panicVal)
+	}
+	if out.err == nil {
 		t.Fatal("held client request succeeded; expected forced connection close")
+	}
+	var netErr net.Error
+	if errors.Is(out.err, context.DeadlineExceeded) || errors.Is(out.err, context.Canceled) || (errors.As(out.err, &netErr) && netErr.Timeout()) {
+		t.Fatalf("held client failed with timeout/cancel (%v) instead of forced connection close", out.err)
 	}
 }
 
@@ -348,8 +377,9 @@ func assertProviderStillLive(t *testing.T, host *countingHost) {
 	if got := host.closes.Load(); got != 0 {
 		t.Fatalf("host.Close ran %d times while handler remained active", got)
 	}
-	if _, err := supply.Of(host.inner, serverInstance).List(t.Context()); err != nil {
-		t.Fatalf("provider unavailable while handler active: %v", err)
+	list, err := supply.Of(host.inner, serverInstance).List(t.Context())
+	if err != nil || list.At != 0 || len(list.Notes) != 0 {
+		t.Fatalf("provider list while handler active = (%+v, %v), want empty at 0", list, err)
 	}
 }
 
@@ -397,6 +427,212 @@ func assertClosedChannel(t *testing.T, ch <-chan struct{}, msg string) {
 	}
 }
 
+type cutoffServer struct {
+	serveFn    func(net.Listener) error
+	shutdownFn func(context.Context) error
+	closeFn    func() error
+}
+
+func (s *cutoffServer) Serve(l net.Listener) error { return s.serveFn(l) }
+
+func (s *cutoffServer) Shutdown(ctx context.Context) error {
+	if s.shutdownFn != nil {
+		return s.shutdownFn(ctx)
+	}
+	return nil
+}
+
+func (s *cutoffServer) Close() error {
+	if s.closeFn != nil {
+		return s.closeFn()
+	}
+	return nil
+}
+
+// loom:tc LDT-065-REQ#TC-26
+func TestServeAdmissionCutoffBlocksLateDispatchAndDrainsAdmitted(t *testing.T) {
+	t.Run("late dispatch after shutdown cutoff rejected before provider", testLateDispatchAfterCutoffRejected)
+	t.Run("shutdown timeout closes admission before Server.Close", testShutdownTimeoutClosesAdmissionBeforeClose)
+	t.Run("admitted handler before cutoff drains before host close", testAdmittedBeforeCutoffDrainsBeforeHostClose)
+}
+
+type cutoffProbe struct {
+	nextCalls   atomic.Int32
+	codeAtClose atomic.Int32
+	captured    http.Handler
+}
+
+func testLateDispatchAfterCutoffRejected(t *testing.T) {
+	host := startTestHost(t)
+	probe := &cutoffProbe{}
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	err := runWithHost(runCtx, host, func() (serveOptions, error) {
+		return serveOptions{
+			listener: noopListener{},
+			handler:  http.HandlerFunc(func(http.ResponseWriter, *http.Request) { probe.nextCalls.Add(1) }),
+			timeout:  context.WithTimeout,
+			newServer: func(_ context.Context, h http.Handler) httpServer {
+				probe.captured = h
+				return &cutoffServer{serveFn: func(net.Listener) error { cancelRun(); return http.ErrServerClosed }}
+			},
+		}, nil
+	})
+	if err != nil {
+		t.Fatalf("runWithHost() = %v, want nil", err)
+	}
+	assertLateDispatchRejected(t, probe.captured, &probe.nextCalls)
+}
+
+func testShutdownTimeoutClosesAdmissionBeforeClose(t *testing.T) {
+	host := startTestHost(t)
+	probe := &cutoffProbe{}
+	clock := newFakeTimeout()
+	t.Cleanup(clock.expireAll)
+	err := runCutoffTimeoutCase(t, cutoffTimeoutCase{host: host, probe: probe, clock: clock})
+	if !errors.Is(err, errServerShutdownLimit) || probe.codeAtClose.Load() != http.StatusServiceUnavailable || probe.nextCalls.Load() != 0 {
+		t.Fatalf("err=%v code=%d nextCalls=%d; want shutdown limit, 503, 0", err, probe.codeAtClose.Load(), probe.nextCalls.Load())
+	}
+}
+
+type cutoffTimeoutCase struct {
+	host  *countingHost
+	probe *cutoffProbe
+	clock *fakeTimeout
+}
+
+func runCutoffTimeoutCase(t *testing.T, tc cutoffTimeoutCase) error {
+	t.Helper()
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	srv := &cutoffServer{
+		serveFn: func(net.Listener) error { cancelRun(); return http.ErrServerClosed },
+		shutdownFn: func(ctx context.Context) error {
+			expireShutdownWait(t, tc.clock)
+			return ctx.Err()
+		},
+		closeFn: func() error {
+			tc.probe.codeAtClose.Store(int32(dispatchSyntheticRequest(tc.probe.captured)))
+			return nil
+		},
+	}
+	return runWithHost(runCtx, tc.host, func() (serveOptions, error) {
+		return serveOptions{
+			listener:  noopListener{},
+			handler:   http.HandlerFunc(func(http.ResponseWriter, *http.Request) { tc.probe.nextCalls.Add(1) }),
+			timeout:   tc.clock.timeout,
+			newServer: func(_ context.Context, h http.Handler) httpServer { tc.probe.captured = h; return srv },
+		}, nil
+	})
+}
+
+func testAdmittedBeforeCutoffDrainsBeforeHostClose(t *testing.T) {
+	tc := setupAdmittedDrainCase(t)
+	var wg sync.WaitGroup
+	t.Cleanup(wg.Wait)
+	runDone := startEarlyReturnWithAdmittedHandler(t, &wg, tc)
+	waitChannel(t, tc.entered, "admitted handler did not enter")
+	if got := tc.host.closes.Load(); got != 0 {
+		t.Fatalf("host.Close ran %d times while admitted handler remained active", got)
+	}
+	tc.releaseFn()
+	assertAdmittedDrainSettled(t, runDone, tc)
+}
+
+func assertAdmittedDrainSettled(t *testing.T, runDone <-chan runOutcome, tc admittedDrainCase) {
+	t.Helper()
+	if err := readRunOutcome(t, runDone, "server run did not finish after handler release"); err != nil {
+		t.Fatalf("runWithHost() = %v, want nil", err)
+	}
+	if err := readRunOutcome(t, tc.reqDone, "admitted synthetic request did not finish"); err != nil {
+		t.Fatalf("admitted synthetic request err = %v, want nil", err)
+	}
+	wantOrder := []string{"handler-exit", "host-close"}
+	if got := tc.order.snapshot(); !slices.Equal(got, wantOrder) {
+		t.Fatalf("release order = %v, want %v", got, wantOrder)
+	}
+}
+
+type admittedDrainCase struct {
+	host      *countingHost
+	order     *orderRecorder
+	entered   chan struct{}
+	release   chan struct{}
+	releaseFn func()
+	reqDone   chan runOutcome
+}
+
+func setupAdmittedDrainCase(t *testing.T) admittedDrainCase {
+	t.Helper()
+	order := &orderRecorder{}
+	host := startTestHost(t)
+	host.order = order
+	release := make(chan struct{})
+	return admittedDrainCase{
+		host:      host,
+		order:     order,
+		entered:   make(chan struct{}),
+		release:   release,
+		releaseFn: closeOnceChan(t, release),
+		reqDone:   make(chan runOutcome, 1),
+	}
+}
+
+func startEarlyReturnWithAdmittedHandler(t *testing.T, wg *sync.WaitGroup, tc admittedDrainCase) <-chan runOutcome {
+	t.Helper()
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	t.Cleanup(cancelRun)
+	done := make(chan runOutcome, 1)
+	wg.Go(func() {
+		defer recoverRunOutcome(done)
+		done <- runOutcome{err: runEarlyAdmittedServer(runCtx, cancelRun, wg, tc)}
+	})
+	return done
+}
+
+func runEarlyAdmittedServer(runCtx context.Context, cancelRun context.CancelFunc, wg *sync.WaitGroup, tc admittedDrainCase) error {
+	return runWithHost(runCtx, tc.host, func() (serveOptions, error) {
+		return serveOptions{
+			listener: noopListener{},
+			handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				defer tc.order.add("handler-exit")
+				close(tc.entered)
+				<-tc.release
+			}),
+			timeout: context.WithTimeout,
+			newServer: func(_ context.Context, h http.Handler) httpServer {
+				return &cutoffServer{serveFn: func(net.Listener) error {
+					wg.Go(func() {
+						defer recoverRunOutcome(tc.reqDone)
+						_ = dispatchSyntheticRequest(h)
+						tc.reqDone <- runOutcome{}
+					})
+					<-tc.entered
+					cancelRun()
+					return http.ErrServerClosed
+				}}
+			},
+		}, nil
+	})
+}
+
+func assertLateDispatchRejected(t *testing.T, h http.Handler, nextCalls *atomic.Int32) {
+	t.Helper()
+	if code := dispatchSyntheticRequest(h); code != http.StatusServiceUnavailable {
+		t.Fatalf("late dispatch status = %d, want %d", code, http.StatusServiceUnavailable)
+	}
+	if got := nextCalls.Load(); got != 0 {
+		t.Fatalf("provider handler entered %d times after cutoff, want 0", got)
+	}
+}
+
+func dispatchSyntheticRequest(h http.Handler) int {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/notes", nil)
+	h.ServeHTTP(rec, req)
+	return rec.Code
+}
+
 func TestServeRejectsNilComponents(t *testing.T) {
 	host := startTestHost(t)
 	validOpts := serveOptions{
@@ -404,6 +640,9 @@ func TestServeRejectsNilComponents(t *testing.T) {
 		handler:   http.NewServeMux(),
 		timeout:   context.WithTimeout,
 		newServer: defaultHTTPServer,
+	}
+	if err := runWithHost(nil, host, func() (serveOptions, error) { return validOpts, nil }); !errors.Is(err, errNilComponent) { //nolint:staticcheck // testing nil context guard
+		t.Fatalf("runWithHost(nil ctx) = %v, want %v", err, errNilComponent)
 	}
 	if err := runWithHost(t.Context(), nil, func() (serveOptions, error) { return validOpts, nil }); !errors.Is(err, errNilComponent) {
 		t.Fatalf("runWithHost(nil host) = %v, want %v", err, errNilComponent)
@@ -414,11 +653,16 @@ func TestServeRejectsNilComponents(t *testing.T) {
 	if err := serve(nil, validOpts); !errors.Is(err, errNilComponent) { //nolint:staticcheck // testing nil context guard
 		t.Fatalf("serve(nil ctx) = %v, want %v", err, errNilComponent)
 	}
+	assertServeNilOptionCases(t, validOpts)
+}
+
+func assertServeNilOptionCases(t *testing.T, valid serveOptions) {
+	t.Helper()
 	bad := []serveOptions{
-		{handler: validOpts.handler, timeout: validOpts.timeout, newServer: validOpts.newServer},
-		{listener: validOpts.listener, timeout: validOpts.timeout, newServer: validOpts.newServer},
-		{listener: validOpts.listener, handler: validOpts.handler, newServer: validOpts.newServer},
-		{listener: validOpts.listener, handler: validOpts.handler, timeout: validOpts.timeout},
+		{handler: valid.handler, timeout: valid.timeout, newServer: valid.newServer},
+		{listener: valid.listener, timeout: valid.timeout, newServer: valid.newServer},
+		{listener: valid.listener, handler: valid.handler, newServer: valid.newServer},
+		{listener: valid.listener, handler: valid.handler, timeout: valid.timeout},
 	}
 	for i, opts := range bad {
 		if err := serve(t.Context(), opts); !errors.Is(err, errNilComponent) {

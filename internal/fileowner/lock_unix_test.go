@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -31,6 +32,7 @@ func TestLockRejectsNilAndClosedFile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open file: %v", err)
 	}
+	t.Cleanup(func() { _ = file.Close() })
 	if err := file.Close(); err != nil {
 		t.Fatalf("close file: %v", err)
 	}
@@ -49,7 +51,11 @@ func makeAliasPaths(t *testing.T, dir, path string) []string {
 	if err := os.Link(path, hardPath); err != nil {
 		t.Fatalf("hard link: %v", err)
 	}
-	return []string{path, filepath.Join(dir, ".", "notes"), symPath, hardPath}
+	dotPath := dir + string(os.PathSeparator) + "." + string(os.PathSeparator) + "notes"
+	if dotPath == path || !strings.Contains(dotPath, string(os.PathSeparator)+"."+string(os.PathSeparator)) {
+		t.Fatalf("dot alias %q was cleaned to %q", dotPath, path)
+	}
+	return []string{path, dotPath, symPath, hardPath}
 }
 
 func TestLockExcludesCompetingDescriptorAndAliases(t *testing.T) {

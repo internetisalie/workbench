@@ -57,13 +57,39 @@ type serveOptions struct {
 
 type trackedHandler struct {
 	next   http.Handler
+	mu     sync.Mutex
+	closed bool
 	active sync.WaitGroup
 }
 
 func (h *trackedHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	h.active.Add(1)
+	if !h.admit() {
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		return
+	}
 	defer h.active.Done()
 	h.next.ServeHTTP(w, r)
+}
+
+func (h *trackedHandler) admit() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed {
+		return false
+	}
+	h.active.Add(1)
+	return true
+}
+
+func (h *trackedHandler) closeAdmission() {
+	h.mu.Lock()
+	h.closed = true
+	h.mu.Unlock()
+}
+
+func (h *trackedHandler) closeAndDrain() {
+	h.closeAdmission()
+	h.active.Wait()
 }
 
 func main() {
@@ -175,10 +201,19 @@ func runServerLoop(serveCtx context.Context, r serverRunner) error {
 	waiterWG.Go(func() {
 		shutdownErr = waitForServerStop(serveCtx, r, &requested)
 	})
+	var finished bool
+	defer func() {
+		if !finished {
+			r.cancelServe()
+			waiterWG.Wait()
+			r.tracked.closeAndDrain()
+		}
+	}()
 	serveErr := r.server.Serve(r.listener)
 	r.cancelServe()
 	waiterWG.Wait()
-	r.tracked.active.Wait()
+	r.tracked.closeAndDrain()
+	finished = true
 	return classifyServeOutcome(serveErr, shutdownErr, requested.Load())
 }
 
@@ -194,16 +229,17 @@ func waitForServerStop(serveCtx context.Context, r serverRunner, requested *atom
 		requested.Store(true)
 	default:
 	}
-	return stopHTTPServer(r.timeout, r.server)
+	return stopHTTPServer(r.timeout, r.tracked, r.server)
 }
 
-func stopHTTPServer(timeout timeoutFunc, server httpServer) error {
+func stopHTTPServer(timeout timeoutFunc, tracked *trackedHandler, server httpServer) error {
 	shutdownCtx, cancel := timeout(context.Background(), serverShutdownTimeout)
 	defer cancel()
 	err := server.Shutdown(shutdownCtx)
 	if err == nil {
 		return nil
 	}
+	tracked.closeAdmission()
 	closeErr := server.Close()
 	if shutdownCtx.Err() != nil {
 		err = fmt.Errorf("server shutdown: %w", errServerShutdownLimit)

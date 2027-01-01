@@ -24,15 +24,18 @@ import (
 )
 
 const (
-	testDeadline      = 10 * time.Second
-	testWaitBudget    = 5 * time.Second
-	testPollEvery     = 20 * time.Millisecond
-	testClockBuf      = 32
-	testRereadBuf     = 16
-	testExpectedReads = 2
-	testThirdRead     = 3
-	seedJournal       = "{\"request\":{\"number\":\"A\",\"text\":\"tea\"},\"note\":{\"id\":\"NOTE-1\",\"text\":\"tea\"}}\n{\"request\":"
+	testDeadline         = 10 * time.Second
+	testContentionWait   = 2 * time.Second
+	testWaitBudget       = 5 * time.Second
+	testPollEvery        = 20 * time.Millisecond
+	testClockBuf         = 32
+	testExpectedReads    = 2
+	testSpuriousWakeLast = 5
+	testPriorityTrials   = 64
+	seedJournal          = "{\"request\":{\"number\":\"A\",\"text\":\"tea\"},\"note\":{\"id\":\"NOTE-1\",\"text\":\"tea\"}}\n{\"request\":"
 )
+
+var errUnexpectedReread = errors.New("unexpected reread on stale wake channel")
 
 type waitHandle struct {
 	delay  time.Duration
@@ -257,7 +260,7 @@ func setupHeldCloseCase(t *testing.T, stopErr error) closeOverrunCase {
 		stops: &atomic.Int32{}, events: logs.events, stopErr: stopErr,
 	}
 	host := startControlledHost(t, hostConfig{
-		name: "demo", log: logs, timeout: clock.timeout, lockFn: fileowner.Lock,
+		name: "demo", log: logs, timeout: clock.timeout, lockFn: fileowner.Lock, newGate: newTurnGate,
 		rows: []Row{heldRow("Work", provider)},
 	})
 	return closeOverrunCase{
@@ -362,57 +365,254 @@ func assertOverrunPreservesStopErr(t *testing.T, wg *sync.WaitGroup, check overr
 	}
 }
 
-// loom:tc LDT-065-REQ#TC-29
-func TestAliasDetectionPrecedesLockCalls(t *testing.T) {
-	dir := t.TempDir()
-	workPath := filepath.Join(dir, "work.notes")
-	writeSeedFile(t, workPath, seedJournal)
-	symPath := filepath.Join(dir, "sym.notes")
-	if err := os.Symlink(workPath, symPath); err != nil {
-		t.Fatalf("symlink: %v", err)
+type raceSettler struct {
+	mu           sync.Mutex
+	calls        int
+	stopEffects  int
+	state        inject.State
+	firstErr     error
+	settleErr    error
+	flipOnReturn bool
+}
+
+func (r *raceSettler) Close(context.Context) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.calls++
+	if r.calls == 1 {
+		r.stopEffects = 1
+		if r.flipOnReturn {
+			r.state = inject.StateClosed
+		}
+		return r.firstErr
 	}
-	hardPath := filepath.Join(dir, "hard.notes")
-	if err := os.Link(workPath, hardPath); err != nil {
-		t.Fatalf("hard link: %v", err)
+	r.state = inject.StateClosed
+	return r.settleErr
+}
+
+func (r *raceSettler) State() inject.State {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.state
+}
+
+// loom:tc LDT-065-REQ#TC-23
+func TestCloseSettlementPreservesStopErrorAndOverrun(t *testing.T) {
+	t.Run("settleContainerClose reads final error after between-Close-and-State settlement", testSettleBetweenCloseAndState)
+	t.Run("settleContainerClose loops while StateClosing then preserves error and overrun", testSettleWhileClosingThenError)
+	t.Run("settleContainerClose terminates when stop hook returns ErrNotStopped", testSettleStopHookReturningErrNotStopped)
+	t.Run("closeChildBounded handles between-Close-and-State and StateClosing", testCloseChildBoundedRaceAndPending)
+	t.Run("hostCloser.settle preserves stop error and root overrun without text matching", testHostCloserSettlePreservesBoth)
+	t.Run("hostCloser.settle preserves root overrun when container close returns stop error alone", testHostCloserSettlePreservesRootOverrun)
+}
+
+func testSettleBetweenCloseAndState(t *testing.T) {
+	stopErr := errors.New("storage close failed")
+	settler := &raceSettler{
+		state: inject.StateClosing, firstErr: inject.ErrNotStopped, settleErr: stopErr, flipOnReturn: true,
 	}
-	aliases := []struct {
-		name string
-		path string
-	}{
-		{name: "identical", path: workPath},
-		{name: "dot segment", path: filepath.Join(dir, ".", "work.notes")},
-		{name: "symlink", path: symPath},
-		{name: "hard link", path: hardPath},
+	finalErr, overrunErr := settleContainerClose(settler)
+	if !errors.Is(finalErr, stopErr) || !errors.Is(overrunErr, inject.ErrNotStopped) {
+		t.Fatalf("settleContainerClose = (%v, %v), want (%v, %v)", finalErr, overrunErr, stopErr, inject.ErrNotStopped)
 	}
-	for _, tt := range aliases {
-		t.Run(tt.name, func(t *testing.T) {
-			assertAliasFailsBeforeLocking(t, workPath, tt.path)
-		})
+	if settler.calls != testExpectedReads || settler.stopEffects != 1 {
+		t.Fatalf("calls=%d stopEffects=%d, want 2 and 1", settler.calls, settler.stopEffects)
 	}
 }
 
-func assertAliasFailsBeforeLocking(t *testing.T, workPath, homePath string) {
+func testSettleWhileClosingThenError(t *testing.T) {
+	stopErr := errors.New("child stop failed")
+	settler := &raceSettler{
+		state: inject.StateClosing, firstErr: inject.ErrNotStopped, settleErr: stopErr,
+	}
+	finalErr, overrunErr := settleContainerClose(settler)
+	if !errors.Is(finalErr, stopErr) || !errors.Is(overrunErr, inject.ErrNotStopped) {
+		t.Fatalf("settleContainerClose = (%v, %v), want (%v, %v)", finalErr, overrunErr, stopErr, inject.ErrNotStopped)
+	}
+	if settler.calls != testExpectedReads || settler.stopEffects != 1 {
+		t.Fatalf("calls=%d stopEffects=%d, want 2 and 1", settler.calls, settler.stopEffects)
+	}
+}
+
+func testSettleStopHookReturningErrNotStopped(t *testing.T) {
+	hookErr := errors.Join(errors.New("hook stop"), inject.ErrNotStopped)
+	settler := &raceSettler{
+		state: inject.StateClosed, firstErr: hookErr, settleErr: hookErr,
+	}
+	finalErr, overrunErr := settleContainerClose(settler)
+	if !errors.Is(finalErr, hookErr) || overrunErr != nil {
+		t.Fatalf("settleContainerClose = (%v, %v), want (%v, nil)", finalErr, overrunErr, hookErr)
+	}
+	if settler.calls != testExpectedReads || settler.stopEffects != 1 {
+		t.Fatalf("calls=%d stopEffects=%d, want 2 and 1", settler.calls, settler.stopEffects)
+	}
+}
+
+func testCloseChildBoundedRaceAndPending(t *testing.T) {
+	stopErr := errors.New("child close failed")
+	raced := &raceSettler{
+		state: inject.StateClosing, firstErr: inject.ErrNotStopped, settleErr: stopErr, flipOnReturn: true,
+	}
+	settled, err := closeChildBounded(t.Context(), raced)
+	if !settled || !errors.Is(err, stopErr) || !errors.Is(err, inject.ErrNotStopped) || raced.stopEffects != 1 {
+		t.Fatalf("closeChildBounded(raced) = (%v, %v, effects=%d), want true + stopErr + ErrNotStopped", settled, err, raced.stopEffects)
+	}
+	stillClosing := &raceSettler{
+		state: inject.StateClosing, firstErr: inject.ErrNotStopped, settleErr: stopErr,
+	}
+	settled, err = closeChildBounded(t.Context(), stillClosing)
+	if settled || !errors.Is(err, inject.ErrNotStopped) || errors.Is(err, stopErr) {
+		t.Fatalf("closeChildBounded(closing) = (%v, %v), want false + ErrNotStopped only", settled, err)
+	}
+}
+
+func testHostCloserSettlePreservesBoth(t *testing.T) {
+	stopErr := errors.New("distinct stop sentinel")
+	settler := &raceSettler{
+		state: inject.StateClosing, firstErr: inject.ErrNotStopped, settleErr: stopErr, flipOnReturn: true,
+	}
+	closer := &hostCloser{settled: make(chan struct{}), rootErr: make(chan rootOutcome, 1)}
+	closer.rootErr <- rootOutcome{err: inject.ErrNotStopped, cmdReturned: true}
+	closer.begin(settler, observe.New(nil))
+	err := closer.wait(t.Context(), "demo", context.WithTimeout)
+	if !errors.Is(err, stopErr) || !errors.Is(err, inject.ErrNotStopped) {
+		t.Fatalf("closer.wait() = %v, want both %v and %v", err, stopErr, inject.ErrNotStopped)
+	}
+	if settler.calls != testExpectedReads || settler.stopEffects != 1 {
+		t.Fatalf("calls=%d stopEffects=%d, want 2 and 1", settler.calls, settler.stopEffects)
+	}
+}
+
+func testHostCloserSettlePreservesRootOverrun(t *testing.T) {
+	stopErr := errors.New("root close stop error")
+	settler := &raceSettler{state: inject.StateClosed, firstErr: stopErr, settleErr: stopErr}
+	closer := &hostCloser{settled: make(chan struct{}), rootErr: make(chan rootOutcome, 1)}
+	closer.rootErr <- rootOutcome{err: inject.ErrNotStopped, cmdReturned: true}
+	closer.begin(settler, observe.New(nil))
+	err := closer.wait(t.Context(), "demo", context.WithTimeout)
+	if !errors.Is(err, stopErr) || !errors.Is(err, inject.ErrNotStopped) {
+		t.Fatalf("closer.wait() = %v, want both %v and %v", err, stopErr, inject.ErrNotStopped)
+	}
+}
+
+// loom:tc LDT-065-REQ#TC-29
+func TestAliasDetectionPrecedesLockCalls(t *testing.T) {
+	pairs := [][2]string{{"Work", "Home"}, {"Work", "Shared"}, {"Home", "Shared"}}
+	kinds := []string{"identical", "dot", "symlink", "hardlink"}
+	for _, pair := range pairs {
+		for _, kind := range kinds {
+			name := pair[0] + "-" + pair[1] + "-" + kind
+			t.Run(name, func(t *testing.T) { assertPairAliasFailsBeforeLocking(t, pair, kind) })
+		}
+	}
+	for _, kind := range kinds {
+		t.Run("all-three-"+kind, func(t *testing.T) { assertTripleAliasFailsBeforeLocking(t, kind) })
+	}
+}
+
+func assertPairAliasFailsBeforeLocking(t *testing.T, pair [2]string, kind string) {
+	t.Helper()
+	dir := t.TempDir()
+	basePath, otherPath := filepath.Join(dir, "base.notes"), filepath.Join(dir, "other.notes")
+	writeSeedFile(t, basePath, seedJournal)
+	writeSeedFile(t, otherPath, seedJournal)
+	paths := map[string]string{"Work": otherPath, "Home": otherPath, "Shared": otherPath}
+	paths[pair[0]], paths[pair[1]] = basePath, buildAliasPath(t, basePath, aliasTarget{kind: kind, tag: "b"})
+	assertZeroLockAliasFailure(t, zeroLockCase{
+		rows:     []Row{InFile("Work", paths["Work"], ""), InFile("Home", paths["Home"], ""), InFile("Shared", paths["Shared"], "")},
+		wantRows: []string{pair[0], pair[1]},
+		paths:    []string{basePath, otherPath},
+	})
+}
+
+func assertTripleAliasFailsBeforeLocking(t *testing.T, kind string) {
+	t.Helper()
+	basePath := filepath.Join(t.TempDir(), "all.notes")
+	writeSeedFile(t, basePath, seedJournal)
+	homePath := buildAliasPath(t, basePath, aliasTarget{kind: kind, tag: "home"})
+	sharedPath := buildAliasPath(t, basePath, aliasTarget{kind: kind, tag: "shared"})
+	assertZeroLockAliasFailure(t, zeroLockCase{
+		rows:     []Row{InFile("Work", basePath, ""), InFile("Home", homePath, ""), InFile("Shared", sharedPath, "")},
+		wantRows: []string{"Work", "Home"},
+		paths:    []string{basePath},
+	})
+}
+
+type aliasTarget struct {
+	kind string
+	tag  string
+}
+
+type zeroLockCase struct {
+	rows     []Row
+	wantRows []string
+	paths    []string
+}
+
+func buildAliasPath(t *testing.T, target string, spec aliasTarget) string {
+	t.Helper()
+	dir := filepath.Dir(target)
+	switch spec.kind {
+	case "identical":
+		return target
+	case "dot":
+		return buildLiteralDotPath(t, target, spec.tag)
+	case "symlink":
+		p := filepath.Join(dir, "sym-"+spec.tag+".notes")
+		if err := os.Symlink(target, p); err != nil {
+			t.Fatalf("symlink: %v", err)
+		}
+		return p
+	default:
+		p := filepath.Join(dir, "hard-"+spec.tag+".notes")
+		if err := os.Link(target, p); err != nil {
+			t.Fatalf("hard link: %v", err)
+		}
+		return p
+	}
+}
+
+func buildLiteralDotPath(t *testing.T, target, tag string) string {
+	t.Helper()
+	sep := string(os.PathSeparator)
+	dot := "." + sep
+	if tag == "shared" {
+		dot = "." + sep + "." + sep
+	}
+	alias := filepath.Dir(target) + sep + dot + filepath.Base(target)
+	if alias == target || !strings.Contains(alias, sep+"."+sep) {
+		t.Fatalf("dot alias %q collapsed to %q", alias, target)
+	}
+	return alias
+}
+
+func assertZeroLockAliasFailure(t *testing.T, tc zeroLockCase) {
 	t.Helper()
 	var lockCalls atomic.Int32
-	_, err := startHost(t.Context(), hostConfig{
+	host, err := startHost(t.Context(), hostConfig{
 		name:    "demo",
 		timeout: context.WithTimeout,
 		lockFn: func(file *os.File) error {
 			lockCalls.Add(1)
 			return fileowner.Lock(file)
 		},
-		rows: []Row{InFile("Work", workPath, ""), InFile("Home", homePath, "")},
+		newGate: newTurnGate,
+		rows:    tc.rows,
 	})
-	if !errors.Is(err, ErrFileConflict) {
-		t.Fatalf("startHost alias err = %v, want %v", err, ErrFileConflict)
+	if host != nil || !errors.Is(err, ErrFileConflict) {
+		t.Fatalf("startHost alias = (%v, %v), want nil + %v", host, err, ErrFileConflict)
 	}
-	if !strings.Contains(err.Error(), "Work") || !strings.Contains(err.Error(), "Home") {
-		t.Fatalf("conflict error %q must name both Work and Home", err.Error())
+	for _, want := range tc.wantRows {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("conflict error %q must name %q", err.Error(), want)
+		}
 	}
 	if got := lockCalls.Load(); got != 0 {
 		t.Fatalf("lockFn called %d times on aliased batch, want 0", got)
 	}
-	assertFileBytes(t, workPath, []byte(seedJournal))
+	for _, path := range tc.paths {
+		assertFileBytes(t, path, []byte(seedJournal))
+	}
 }
 
 // loom:tc LDT-065-REQ#TC-29a
@@ -445,13 +645,13 @@ func runBatchRollbackCase(t *testing.T, wantErr error, holdExtern bool) {
 	workPath, homePath := filepath.Join(dir, "work.notes"), filepath.Join(dir, "home.notes")
 	writeSeedFile(t, workPath, seedJournal)
 	writeSeedFile(t, homePath, seedJournal)
-	lockFn := buildSecondFailureLocker(t, homePath, rollbackLockerConfig{failErr: wantErr, holdExtern: holdExtern})
-	_, err := startHost(t.Context(), hostConfig{
-		name: "demo", timeout: context.WithTimeout, lockFn: lockFn,
-		rows: []Row{InFile("Work", workPath, ""), InFile("Home", homePath, "")},
+	host, err := startHost(t.Context(), hostConfig{
+		name: "demo", timeout: context.WithTimeout, newGate: newTurnGate,
+		lockFn: buildSecondFailureLocker(t, homePath, rollbackLockerConfig{failErr: wantErr, holdExtern: holdExtern}),
+		rows:   []Row{InFile("Work", workPath, ""), InFile("Home", homePath, "")},
 	})
-	if !errors.Is(err, ErrFileConflict) || !errors.Is(err, wantErr) {
-		t.Fatalf("startHost err = %v, want %v and %v", err, ErrFileConflict, wantErr)
+	if host != nil || !errors.Is(err, ErrFileConflict) || !errors.Is(err, wantErr) {
+		t.Fatalf("startHost = (%v, %v), want nil + %v and %v", host, err, ErrFileConflict, wantErr)
 	}
 	if !strings.Contains(err.Error(), "Home") {
 		t.Fatalf("error %q must name Home", err.Error())
@@ -464,8 +664,7 @@ func runBatchRollbackCase(t *testing.T, wantErr error, holdExtern bool) {
 func buildSecondFailureLocker(t *testing.T, homePath string, cfg rollbackLockerConfig) func(*os.File) error {
 	t.Helper()
 	if cfg.holdExtern {
-		holder := openAndLockFile(t, homePath)
-		t.Cleanup(func() { _ = holder.Close() })
+		_ = openAndLockFile(t, homePath)
 		return fileowner.Lock
 	}
 	var calls atomic.Int32
@@ -479,11 +678,12 @@ func buildSecondFailureLocker(t *testing.T, homePath string, cfg rollbackLockerC
 
 // loom:tc LDT-065-REQ#TC-29a
 func TestRestartAliasRefusedBeforeLockAndExternalConflictRefused(t *testing.T) {
-	t.Run("live alias rejected before lock call", testRestartAliasBeforeLock)
+	t.Run("live symlink alias rejected before lock call", func(t *testing.T) { testRestartAliasBeforeLock(t, "symlink") })
+	t.Run("live hardlink alias rejected before lock call", func(t *testing.T) { testRestartAliasBeforeLock(t, "hardlink") })
 	t.Run("external lock on distinct file rejected", testRestartExternalLock)
 }
 
-func testRestartAliasBeforeLock(t *testing.T) {
+func testRestartAliasBeforeLock(t *testing.T, kind string) {
 	dir := t.TempDir()
 	workPath, homePath := filepath.Join(dir, "work.notes"), filepath.Join(dir, "home.notes")
 	var lockCalls atomic.Int32
@@ -494,14 +694,18 @@ func testRestartAliasBeforeLock(t *testing.T) {
 			lockCalls.Add(1)
 			return fileowner.Lock(file)
 		},
-		rows: []Row{InFile("Work", workPath, ""), InFile("Home", homePath, "")},
+		newGate: newTurnGate,
+		rows:    []Row{InFile("Work", workPath, ""), InFile("Home", homePath, "")},
 	})
-	assertRestartAliasSkipsLock(t, host, restartAliasTarget{workPath: workPath, homePath: homePath, lockCalls: &lockCalls})
+	assertRestartAliasSkipsLock(t, host, restartAliasTarget{
+		workPath: workPath, homePath: homePath, kind: kind, lockCalls: &lockCalls,
+	})
 }
 
 type restartAliasTarget struct {
 	workPath  string
 	homePath  string
+	kind      string
 	lockCalls *atomic.Int32
 }
 
@@ -513,16 +717,33 @@ func assertRestartAliasSkipsLock(t *testing.T, host *Host, target restartAliasTa
 	if err := os.Remove(target.workPath); err != nil {
 		t.Fatalf("remove Work: %v", err)
 	}
-	if err := os.Symlink(target.homePath, target.workPath); err != nil {
-		t.Fatalf("symlink Work->Home: %v", err)
-	}
+	linkRestartAlias(t, restartLinkSpec{target: target.homePath, dst: target.workPath, kind: target.kind})
 	before := target.lockCalls.Load()
 	err := host.Restart(t.Context(), "Work")
-	if !errors.Is(err, ErrFileConflict) || !strings.Contains(err.Error(), "Home") {
-		t.Fatalf("Restart alias err = %v, want ErrFileConflict naming Home", err)
+	if !errors.Is(err, ErrFileConflict) || !strings.Contains(err.Error(), "Home") || !strings.Contains(err.Error(), "Work") {
+		t.Fatalf("Restart alias err = %v, want ErrFileConflict naming Work and Home", err)
 	}
 	if got := target.lockCalls.Load() - before; got != 0 {
 		t.Fatalf("lockFn called %d times on aliased Restart, want 0", got)
+	}
+}
+
+type restartLinkSpec struct {
+	target string
+	dst    string
+	kind   string
+}
+
+func linkRestartAlias(t *testing.T, spec restartLinkSpec) {
+	t.Helper()
+	if spec.kind == "symlink" {
+		if err := os.Symlink(spec.target, spec.dst); err != nil {
+			t.Fatalf("symlink Work->Home: %v", err)
+		}
+		return
+	}
+	if err := os.Link(spec.target, spec.dst); err != nil {
+		t.Fatalf("hardlink Work->Home: %v", err)
 	}
 }
 
@@ -530,15 +751,14 @@ func testRestartExternalLock(t *testing.T) {
 	dir := t.TempDir()
 	workPath, homePath := filepath.Join(dir, "work.notes"), filepath.Join(dir, "home.notes")
 	host := startControlledHost(t, hostConfig{
-		name: "demo", timeout: context.WithTimeout, lockFn: fileowner.Lock,
+		name: "demo", timeout: context.WithTimeout, lockFn: fileowner.Lock, newGate: newTurnGate,
 		rows: []Row{InFile("Work", workPath, ""), InFile("Home", homePath, "")},
 	})
 	if err := host.Stop(t.Context(), "Work"); err != nil {
 		t.Fatalf("Stop Work: %v", err)
 	}
 	writeSeedFile(t, workPath, seedJournal)
-	holder := openAndLockFile(t, workPath)
-	t.Cleanup(func() { _ = holder.Close() })
+	_ = openAndLockFile(t, workPath)
 	if err := host.Restart(t.Context(), "Work"); !errors.Is(err, ErrFileConflict) || !errors.Is(err, fileowner.ErrHeld) {
 		t.Fatalf("Restart locked err = %v, want ErrFileConflict + ErrHeld", err)
 	}
@@ -572,8 +792,9 @@ type stalledSyncCheck struct {
 // loom:tc LDT-065-REQ#TC-30
 func TestBookChangesAndListUnblockedDuringStalledSync(t *testing.T) {
 	svc, check := setupStalledSyncHost(t)
-	if r := svc.Write(t.Context(), notes.Request{Number: "A", Text: "tea"}); r.Outcome != notes.Accepted {
-		t.Fatalf("seed write = %+v, want accepted", r)
+	wantSeed := notes.Result{Outcome: notes.Accepted, Note: notes.Note{ID: "NOTE-1", Text: "tea"}}
+	if r := svc.Write(t.Context(), notes.Request{Number: "A", Text: "tea"}); r != wantSeed {
+		t.Fatalf("seed write = %+v, want %+v", r, wantSeed)
 	}
 	assertDefensiveListCopy(t, svc)
 	verifyStalledSyncReaders(t, svc, check)
@@ -582,26 +803,31 @@ func TestBookChangesAndListUnblockedDuringStalledSync(t *testing.T) {
 func setupStalledSyncHost(t *testing.T) (notes.Notes, stalledSyncCheck) {
 	t.Helper()
 	check := stalledSyncCheck{clock: newFakeClock(), entered: make(chan struct{}), release: make(chan struct{})}
-	row := InFile("Work", filepath.Join(t.TempDir(), "work.notes"), "")
-	row.local.wrapSink = func(file *os.File) syncWriter {
-		return &gatedSink{file: file, stallAt: 2, entered: check.entered, release: check.release}
-	}
+	row := inFile("Work", localRowOptions{
+		path: filepath.Join(t.TempDir(), "work.notes"),
+		wrapSink: func(file *os.File) syncWriter {
+			return &gatedSink{file: file, stallAt: 2, entered: check.entered, release: check.release}
+		},
+		newStore: newPublishedStore,
+		newGate:  newTurnGate,
+	})
 	host := startControlledHost(t, hostConfig{
-		name: "demo", timeout: check.clock.timeout, lockFn: fileowner.Lock, rows: []Row{row},
+		name: "demo", timeout: check.clock.timeout, lockFn: fileowner.Lock, newGate: newTurnGate, rows: []Row{row},
 	})
 	return Of(host, "Work"), check
 }
 
 func assertDefensiveListCopy(t *testing.T, svc notes.Notes) {
 	t.Helper()
+	wantNotes := []notes.Note{{ID: "NOTE-1", Text: "tea"}}
 	got, err := svc.List(t.Context())
-	if err != nil || len(got.Notes) != 1 || got.Notes[0].Text != "tea" {
-		t.Fatalf("initial List = %+v, %v", got, err)
+	if err != nil || got.At != 1 || !slices.Equal(got.Notes, wantNotes) {
+		t.Fatalf("initial List = (%+v, %v), want %+v at 1", got, err, wantNotes)
 	}
 	got.Notes[0].Text = "corrupted"
 	again, err := svc.List(t.Context())
-	if err != nil || !slices.Equal(again.Notes, []notes.Note{{ID: "NOTE-1", Text: "tea"}}) || again.At != 1 {
-		t.Fatalf("List after caller mutation = %+v, %v", again, err)
+	if err != nil || again.At != 1 || !slices.Equal(again.Notes, wantNotes) {
+		t.Fatalf("List after caller mutation = (%+v, %v), want %+v at 1", again, err, wantNotes)
 	}
 }
 
@@ -724,53 +950,71 @@ func (s *failingSink) Sync() error {
 // loom:tc LDT-065-REQ#TC-30b
 func TestJournalPoisonOnPartialAppendAndSyncFailure(t *testing.T) {
 	t.Run("partial append failure", func(t *testing.T) {
-		runPoisonCase(t, true, 1)
+		runPoisonCase(t, true, notes.List{Notes: []notes.Note{{ID: "NOTE-1", Text: "tea"}}, At: 1})
 	})
 	t.Run("sync failure after complete line", func(t *testing.T) {
-		runPoisonCase(t, false, 2)
+		runPoisonCase(t, false, notes.List{Notes: []notes.Note{{ID: "NOTE-1", Text: "tea"}, {ID: "NOTE-2", Text: "milk"}}, At: 2})
 	})
 }
 
-func runPoisonCase(t *testing.T, partialAppend bool, wantReopenPos notes.Position) {
+func runPoisonCase(t *testing.T, partialAppend bool, wantReopen notes.List) {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "work.notes")
 	fault := errors.New("disk fault")
-	row := InFile("Work", path, "")
-	row.local.wrapSink = func(file *os.File) syncWriter {
-		return &failingSink{file: file, failAt: 2, partialAppend: partialAppend, failErr: fault}
-	}
-	host := startControlledHost(t, hostConfig{
-		name: "demo", timeout: context.WithTimeout, lockFn: fileowner.Lock, rows: []Row{row},
+	row := inFile("Work", localRowOptions{
+		path: path,
+		wrapSink: func(file *os.File) syncWriter {
+			return &failingSink{file: file, failAt: 2, partialAppend: partialAppend, failErr: fault}
+		},
+		newStore: newPublishedStore,
+		newGate:  newTurnGate,
 	})
-	svc := Of(host, "Work")
-	if r := svc.Write(t.Context(), notes.Request{Number: "A", Text: "tea"}); r.Outcome != notes.Accepted {
-		t.Fatalf("seed A = %+v", r)
-	}
-	assertPoisonedWriteSequence(t, host, path)
-	if err := host.Close(context.Background()); err != nil {
-		t.Fatalf("close poisoned host: %v", err)
-	}
-	assertReopenAndReplayB(t, path, wantReopenPos)
+	host := startControlledHost(t, hostConfig{
+		name: "demo", timeout: context.WithTimeout, lockFn: fileowner.Lock, newGate: newTurnGate, rows: []Row{row},
+	})
+	assertPoisonSeedAndFault(t, poisonCheck{host: host, path: path, fault: fault, wantReopen: wantReopen})
 }
 
-func assertPoisonedWriteSequence(t *testing.T, host *Host, path string) {
+type poisonCheck struct {
+	host       *Host
+	path       string
+	fault      error
+	wantReopen notes.List
+}
+
+func assertPoisonSeedAndFault(t *testing.T, tc poisonCheck) {
 	t.Helper()
-	svc := Of(host, "Work")
-	if r := svc.Write(t.Context(), notes.Request{Number: "B", Text: "milk"}); r.Outcome != notes.Unknown || r.Reason == "" {
-		t.Fatalf("failed write B = %+v, want unknown with reason", r)
+	wantSeed := notes.Result{Outcome: notes.Accepted, Note: notes.Note{ID: "NOTE-1", Text: "tea"}}
+	if r := Of(tc.host, "Work").Write(t.Context(), notes.Request{Number: "A", Text: "tea"}); r != wantSeed {
+		t.Fatalf("seed A = %+v, want %+v", r, wantSeed)
 	}
-	if view := Health(host, "Work"); view.State != observe.Failed {
-		t.Fatalf("Work health after fault = %+v, want failed", view)
+	assertPoisonedWriteSequence(t, tc)
+	if err := tc.host.Close(context.Background()); err != nil {
+		t.Fatalf("close poisoned host: %v", err)
 	}
-	bytesAfterB := readAllBytes(t, path)
-	if r := svc.Write(t.Context(), notes.Request{Number: "C", Text: "oat"}); r.Outcome != notes.Refused {
-		t.Fatalf("write C after poison = %+v, want refused", r)
+	assertReopenAndReplayB(t, tc.path, tc.wantReopen)
+}
+
+func assertPoisonedWriteSequence(t *testing.T, tc poisonCheck) {
+	t.Helper()
+	svc := Of(tc.host, "Work")
+	wantUnknown := notes.Result{Outcome: notes.Unknown, Reason: tc.fault.Error()}
+	if r := svc.Write(t.Context(), notes.Request{Number: "B", Text: "milk"}); r != wantUnknown {
+		t.Fatalf("failed write B = %+v, want %+v", r, wantUnknown)
 	}
-	assertFileBytes(t, path, bytesAfterB)
+	if view := Health(tc.host, "Work"); view.State != observe.Failed || !strings.Contains(view.Reason, tc.fault.Error()) {
+		t.Fatalf("Work health after fault = %+v, want failed with %q", view, tc.fault.Error())
+	}
+	bytesAfterB := readAllBytes(t, tc.path)
+	wantRefused := notes.Result{Outcome: notes.Refused, Reason: tc.fault.Error()}
+	if r := svc.Write(t.Context(), notes.Request{Number: "C", Text: "oat"}); r != wantRefused {
+		t.Fatalf("write C after poison = %+v, want %+v", r, wantRefused)
+	}
+	assertFileBytes(t, tc.path, bytesAfterB)
 	assertListAtOne(t, svc)
 }
 
-func assertReopenAndReplayB(t *testing.T, path string, wantReopenPos notes.Position) {
+func assertReopenAndReplayB(t *testing.T, path string, wantReopen notes.List) {
 	t.Helper()
 	reopened, err := Start(t.Context(), "reopen", nil, InFile("Work", path, ""))
 	if err != nil {
@@ -778,8 +1022,8 @@ func assertReopenAndReplayB(t *testing.T, path string, wantReopenPos notes.Posit
 	}
 	t.Cleanup(func() { _ = reopened.Close(context.Background()) })
 	svc := Of(reopened, "Work")
-	if list, listErr := svc.List(t.Context()); listErr != nil || list.At != wantReopenPos {
-		t.Fatalf("reopened List = %+v, %v; want position %d", list, listErr, wantReopenPos)
+	if list, listErr := svc.List(t.Context()); listErr != nil || list.At != wantReopen.At || !slices.Equal(list.Notes, wantReopen.Notes) {
+		t.Fatalf("reopened List = (%+v, %v); want %+v", list, listErr, wantReopen)
 	}
 	assertReplayBAndFinalList(t, svc)
 }
@@ -805,7 +1049,7 @@ func TestWaitingChangesWokenByWriteAndEmptyExpiry(t *testing.T) {
 func testWaitingChangesInProcess(t *testing.T) {
 	clock := newFakeClock()
 	host := startControlledHost(t, hostConfig{
-		name: "demo", timeout: clock.timeout, lockFn: fileowner.Lock,
+		name: "demo", timeout: clock.timeout, lockFn: fileowner.Lock, newGate: newTurnGate,
 		rows: []Row{InFile("Work", filepath.Join(t.TempDir(), "work.notes"), "")},
 	})
 	svc := Of(host, "Work")
@@ -829,11 +1073,12 @@ func assertWaitingWakeAndEmptyExpiry(t *testing.T, target wakeAndEmptyTarget) {
 	registerTeardown(t, &wg, target.clock)
 	done := startAsyncChanges(t.Context(), &wg, target.waiter, 0)
 	_ = nextWait(t, target.clock, testWaitBudget)
-	res := target.writer.Write(t.Context(), notes.Request{Number: "A", Text: "news"})
-	if res.Outcome != notes.Accepted {
-		t.Fatalf("write news = %+v, want accepted", res)
+	wantNote := notes.Note{ID: "NOTE-1", Text: "news"}
+	wantRes := notes.Result{Outcome: notes.Accepted, Note: wantNote}
+	if res := target.writer.Write(t.Context(), notes.Request{Number: "A", Text: "news"}); res != wantRes {
+		t.Fatalf("write news = %+v, want %+v", res, wantRes)
 	}
-	assertWakeDelivered(t, done, res.Note)
+	assertWakeDelivered(t, done, wantNote)
 	assertPositiveEmptyWait(t, &wg, target)
 }
 
@@ -864,7 +1109,7 @@ func TestStopInterruptsWaitingChanges(t *testing.T) {
 func testStopInterruptsInProcessChanges(t *testing.T) {
 	clock := newFakeClock()
 	host := startControlledHost(t, hostConfig{
-		name: "demo", timeout: clock.timeout, lockFn: fileowner.Lock,
+		name: "demo", timeout: clock.timeout, lockFn: fileowner.Lock, newGate: newTurnGate,
 		rows: []Row{InFile("Work", filepath.Join(t.TempDir(), "work.notes"), "")},
 	})
 	var wg sync.WaitGroup
@@ -893,8 +1138,8 @@ func testStopInterruptsRemoteChanges(t *testing.T) {
 	if !errors.Is(out.err, notes.ErrUnreachable) || !errors.Is(out.err, context.Canceled) || errors.Is(out.err, notes.ErrStopped) || len(out.changes) != 0 {
 		t.Fatalf("remote Stop Changes = (%+v, %v), want empty + ErrUnreachable+Canceled (not ErrStopped)", out.changes, out.err)
 	}
-	if _, err := fix.serverSvc.List(t.Context()); err != nil {
-		t.Fatalf("server affected by client Stop: %v", err)
+	if list, err := fix.serverSvc.List(t.Context()); err != nil || list.At != 0 || len(list.Notes) != 0 {
+		t.Fatalf("server list after client Stop = (%+v, %v), want empty at 0", list, err)
 	}
 }
 
@@ -910,19 +1155,244 @@ func startRemoteFixture(t *testing.T) remoteFixture {
 	t.Helper()
 	serverClock := newFakeClock()
 	serverHost := startControlledHost(t, hostConfig{
-		name: "server", timeout: serverClock.timeout, lockFn: fileowner.Lock,
+		name: "server", timeout: serverClock.timeout, lockFn: fileowner.Lock, newGate: newTurnGate,
 		rows: []Row{InFile("Server", filepath.Join(t.TempDir(), "server.notes"), "")},
 	})
 	srv := httptest.NewServer(Handler(Of(serverHost, "Server")))
 	t.Cleanup(srv.Close)
 	t.Cleanup(serverClock.expireAll)
 	clientHost := startControlledHost(t, hostConfig{
-		name: "client", timeout: context.WithTimeout, lockFn: fileowner.Lock,
+		name: "client", timeout: context.WithTimeout, lockFn: fileowner.Lock, newGate: newTurnGate,
 		rows: []Row{FromServer("Shared", srv.URL, "", testPollEvery)},
 	})
 	return remoteFixture{
 		serverHost: serverHost, clientHost: clientHost, serverClock: serverClock,
 		serverSvc: Of(serverHost, "Server"), clientSvc: Of(clientHost, "Shared"),
+	}
+}
+
+type observingGate struct {
+	inner   channelGate
+	waiting chan struct{}
+}
+
+func newObservingGate() *observingGate {
+	return &observingGate{
+		inner:   channelGate{busy: make(chan struct{}, 1)},
+		waiting: make(chan struct{}, 1),
+	}
+}
+
+func (g *observingGate) Acquire(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case g.inner.busy <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-g.inner.busy
+			return err
+		}
+		return nil
+	default:
+	}
+	select {
+	case g.waiting <- struct{}{}:
+	default:
+	}
+	return g.inner.Acquire(ctx)
+}
+
+func (g *observingGate) Release() { g.inner.Release() }
+
+// loom:tc LDT-065-REQ#TC-30
+func TestContendingWriteAndLifecycleHonorCancellation(t *testing.T) {
+	t.Run("contending writer honors cancel and deadline during stalled sync", testContendingWriterCancellation)
+	t.Run("contending Stop and Restart honor cancel and deadline while owner holds slot", testContendingSlotLifecycleCancellation)
+}
+
+type writerContention struct {
+	svc  notes.Notes
+	gate *observingGate
+}
+
+func testContendingWriterCancellation(t *testing.T) {
+	target := setupGatedWriterContention(t)
+	var wg sync.WaitGroup
+	registerTeardown(t, &wg, target.check.clock)
+	release := closeOnce(t, target.check.release)
+	write1 := startAsyncWrite(t.Context(), &wg, target.svc, notes.Request{Number: "B", Text: "milk"})
+	awaitSignal(t, target.check.entered, "owner write did not enter stalled sync")
+	assertContendingWritersRefused(t, &wg, writerContention{svc: target.svc, gate: target.gate})
+	assertListAtOne(t, target.svc)
+	release()
+	assertOwnerAndFollowupWrites(t, target.svc, write1)
+}
+
+type gatedWriterFixture struct {
+	svc   notes.Notes
+	gate  *observingGate
+	check stalledSyncCheck
+}
+
+func setupGatedWriterContention(t *testing.T) gatedWriterFixture {
+	t.Helper()
+	gate := newObservingGate()
+	check := stalledSyncCheck{clock: newFakeClock(), entered: make(chan struct{}), release: make(chan struct{})}
+	return gatedWriterFixture{svc: startGatedWriterHost(t, gate, check), gate: gate, check: check}
+}
+
+func startGatedWriterHost(t *testing.T, gate *observingGate, check stalledSyncCheck) notes.Notes {
+	t.Helper()
+	row := inFile("Work", localRowOptions{
+		path: filepath.Join(t.TempDir(), "work.notes"),
+		wrapSink: func(file *os.File) syncWriter {
+			return &gatedSink{file: file, stallAt: 2, entered: check.entered, release: check.release}
+		},
+		newStore: newPublishedStore,
+		newGate:  func() turnGate { return gate },
+	})
+	host := startControlledHost(t, hostConfig{
+		name: "demo", timeout: check.clock.timeout, lockFn: fileowner.Lock, newGate: newTurnGate, rows: []Row{row},
+	})
+	svc := Of(host, "Work")
+	wantSeed := notes.Result{Outcome: notes.Accepted, Note: notes.Note{ID: "NOTE-1", Text: "tea"}}
+	if r := svc.Write(t.Context(), notes.Request{Number: "A", Text: "tea"}); r != wantSeed {
+		t.Fatalf("seed write = %+v, want %+v", r, wantSeed)
+	}
+	return svc
+}
+
+func assertContendingWritersRefused(t *testing.T, wg *sync.WaitGroup, target writerContention) {
+	t.Helper()
+	assertContendingWriterCancel(t, wg, target)
+	assertContendingWriterDeadline(t, wg, target)
+}
+
+func assertContendingWriterCancel(t *testing.T, wg *sync.WaitGroup, target writerContention) {
+	t.Helper()
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := startAsyncWrite(cancelCtx, wg, target.svc, notes.Request{Number: "C", Text: "oat"})
+	awaitSignal(t, target.gate.waiting, "contending cancel writer did not enter gate wait")
+	cancel()
+	want := notes.Result{Outcome: notes.Refused, Reason: context.Canceled.Error()}
+	if r := readWriteWithin(t, done, waitSpec{limit: testContentionWait, msg: "canceled contending writer blocked"}); r != want {
+		t.Fatalf("canceled writer = %+v, want %+v", r, want)
+	}
+}
+
+func assertContendingWriterDeadline(t *testing.T, wg *sync.WaitGroup, target writerContention) {
+	t.Helper()
+	caller := newControllableDeadline()
+	done := startAsyncWrite(caller, wg, target.svc, notes.Request{Number: "D", Text: "rye"})
+	awaitSignal(t, target.gate.waiting, "contending deadline writer did not enter gate wait")
+	caller.expire()
+	want := notes.Result{Outcome: notes.Refused, Reason: context.DeadlineExceeded.Error()}
+	if r := readWriteWithin(t, done, waitSpec{limit: testContentionWait, msg: "deadline contending writer blocked"}); r != want {
+		t.Fatalf("deadline writer = %+v, want %+v", r, want)
+	}
+}
+
+func assertOwnerAndFollowupWrites(t *testing.T, svc notes.Notes, write1 <-chan writeOutcome) {
+	t.Helper()
+	want2 := notes.Note{ID: "NOTE-2", Text: "milk"}
+	if r := readWriteOutcome(t, write1, "owner write did not finish after release"); r != (notes.Result{Outcome: notes.Accepted, Note: want2}) {
+		t.Fatalf("owner write = %+v, want accepted %+v", r, want2)
+	}
+	want3 := notes.Note{ID: "NOTE-3", Text: "fig"}
+	if r := svc.Write(t.Context(), notes.Request{Number: "E", Text: "fig"}); r != (notes.Result{Outcome: notes.Accepted, Note: want3}) {
+		t.Fatalf("followup write = %+v, want accepted %+v", r, want3)
+	}
+	wantNotes := []notes.Note{{ID: "NOTE-1", Text: "tea"}, want2, want3}
+	if list, err := svc.List(t.Context()); err != nil || list.At != 3 || !slices.Equal(list.Notes, wantNotes) {
+		t.Fatalf("final list = (%+v, %v), want %+v at 3", list, err, wantNotes)
+	}
+}
+
+type slotContention struct {
+	tc        closeOverrunCase
+	gate      *observingGate
+	heldDone  <-chan errOutcome
+	ownerStop <-chan errOutcome
+}
+
+func testContendingSlotLifecycleCancellation(t *testing.T) {
+	gate := newObservingGate()
+	tc := setupSlotContentionCase(t, gate)
+	var wg sync.WaitGroup
+	registerTeardown(t, &wg, tc.clock)
+	tc.releaseFn = closeOnce(t, tc.release)
+	heldDone := startHeldCall(&wg, Of(tc.host, "Work"))
+	awaitSignal(t, tc.entered, "held call did not enter")
+	exerciseSlotContention(t, &wg, slotContention{tc: tc, gate: gate, heldDone: heldDone})
+}
+
+func exerciseSlotContention(t *testing.T, wg *sync.WaitGroup, sc slotContention) {
+	t.Helper()
+	ownerCtx, cancelOwner := context.WithCancel(t.Context())
+	defer cancelOwner()
+	sc.ownerStop = startStopCall(ownerCtx, wg, sc.tc.host, "Work")
+	assertSlotContendersCanceled(t, wg, sc)
+	if got := sc.tc.stops.Load(); got != 0 {
+		t.Fatalf("Shutdown ran %d times while held call active", got)
+	}
+	cancelOwner()
+	assertOwnerOverrunThenCleanSettle(t, sc)
+}
+
+func setupSlotContentionCase(t *testing.T, gate *observingGate) closeOverrunCase {
+	t.Helper()
+	clock := newFakeClock()
+	provider := &heldProvider{
+		entered: make(chan struct{}), release: make(chan struct{}), stops: &atomic.Int32{},
+	}
+	host := startControlledHost(t, hostConfig{
+		name: "demo", timeout: clock.timeout, lockFn: fileowner.Lock,
+		newGate: func() turnGate { return gate },
+		rows:    []Row{heldRow("Work", provider)},
+	})
+	return closeOverrunCase{
+		host: host, clock: clock, stops: provider.stops, entered: provider.entered, release: provider.release,
+	}
+}
+
+func assertSlotContendersCanceled(t *testing.T, wg *sync.WaitGroup, sc slotContention) {
+	t.Helper()
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	restartDone := startRestartCall(cancelCtx, wg, sc.tc.host, "Work")
+	awaitSignal(t, sc.gate.waiting, "contending Restart did not wait on slot gate")
+	cancel()
+	if err := readErrWithin(t, restartDone, waitSpec{limit: testContentionWait, msg: "canceled Restart blocked"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled Restart = %v, want %v", err, context.Canceled)
+	}
+	caller := newControllableDeadline()
+	stopDone := startStopCall(caller, wg, sc.tc.host, "Work")
+	awaitSignal(t, sc.gate.waiting, "contending Stop did not wait on slot gate")
+	caller.expire()
+	if err := readErrWithin(t, stopDone, waitSpec{limit: testContentionWait, msg: "deadline Stop blocked"}); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("deadline Stop = %v, want %v", err, context.DeadlineExceeded)
+	}
+}
+
+func assertOwnerOverrunThenCleanSettle(t *testing.T, sc slotContention) {
+	t.Helper()
+	if err := readErrOutcome(t, sc.ownerStop, "owner Stop did not return after cancel"); !errors.Is(err, inject.ErrNotStopped) {
+		t.Fatalf("owner Stop = %v, want %v", err, inject.ErrNotStopped)
+	}
+	if got := sc.tc.stops.Load(); got != 0 {
+		t.Fatalf("Shutdown ran %d times before held call released", got)
+	}
+	sc.tc.releaseFn()
+	if err := readErrOutcome(t, sc.heldDone, "held call did not return"); err != nil {
+		t.Fatalf("held call = %v, want nil", err)
+	}
+	if err := sc.tc.host.Stop(t.Context(), "Work"); err != nil {
+		t.Fatalf("settled Stop = %v, want nil", err)
+	}
+	if got := sc.tc.stops.Load(); got != 1 {
+		t.Fatalf("Shutdown count = %d, want 1", got)
 	}
 }
 
@@ -932,31 +1402,59 @@ func TestBookChangesUsesOneDerivedContextAcrossWake(t *testing.T) {
 	t.Run("delivers committed change after observed spurious wake", testSingleBudgetDeliversAfterWake)
 }
 
+type observedStore struct {
+	inner   *publishedBook
+	reads   atomic.Int32
+	allowed atomic.Int32
+	notify  chan struct{}
+}
+
+func newObservedStore() *observedStore {
+	p := &publishedBook{}
+	p.init(nil)
+	s := &observedStore{inner: p, notify: make(chan struct{}, 1)}
+	s.allowed.Store(1)
+	return s
+}
+
+func (o *observedStore) init(entries []entry) { o.inner.init(entries) }
+func (o *observedStore) snapshot() notes.List { return o.inner.snapshot() }
+func (o *observedStore) publish(e entry)      { o.inner.publish(e) }
+func (o *observedStore) planWrite(r notes.Request) (notes.Note, notes.Result, bool) {
+	return o.inner.planWrite(r)
+}
+
+func (o *observedStore) since(after notes.Position) ([]notes.Change, <-chan struct{}, error) {
+	n := o.reads.Add(1)
+	select {
+	case o.notify <- struct{}{}:
+	default:
+	}
+	if n > o.allowed.Load() {
+		return nil, nil, errUnexpectedReread
+	}
+	return o.inner.since(after)
+}
+
 type observedBook struct {
 	book         *book
+	store        *observedStore
 	clock        *fakeClock
-	rereads      <-chan int
 	timeoutCalls *atomic.Int32
 }
 
 func newObservedBook() observedBook {
 	clock := newFakeClock()
 	calls := &atomic.Int32{}
-	rereads := make(chan int, testRereadBuf)
-	var reads atomic.Int32
+	store := newObservedStore()
 	b := &book{
+		store: store,
 		timeout: func(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
 			calls.Add(1)
 			return clock.timeout(parent, d)
 		},
 	}
-	b.since = func(after notes.Position) ([]notes.Change, <-chan struct{}, error) {
-		changes, ch, err := readBookSince(b, after)
-		rereads <- int(reads.Add(1))
-		return changes, ch, err
-	}
-	b.state.init(nil)
-	return observedBook{book: b, clock: clock, rereads: rereads, timeoutCalls: calls}
+	return observedBook{book: b, store: store, clock: clock, timeoutCalls: calls}
 }
 
 func testSingleBudgetExpiresAfterWakes(t *testing.T) {
@@ -965,12 +1463,14 @@ func testSingleBudgetExpiresAfterWakes(t *testing.T) {
 	registerTeardown(t, &wg, obs.clock)
 	done := startAsyncChanges(t.Context(), &wg, obs.book, 0)
 	wait := awaitInitialBookWait(t, obs)
-	assertObservedSpuriousWake(t, obs, testExpectedReads)
-	assertObservedSpuriousWake(t, obs, testThirdRead)
+	for want := int32(testExpectedReads); want <= testSpuriousWakeLast; want++ {
+		assertObservedSpuriousWake(t, obs, want)
+	}
 	wait.expire()
 	out := readChangesOutcome(t, done, "Changes did not return after single derived wait expired")
-	if out.err != nil || len(out.changes) != 0 || obs.timeoutCalls.Load() != 1 {
-		t.Fatalf("Changes = (%+v, %v), timeoutCalls = %d; want empty, nil, 1", out.changes, out.err, obs.timeoutCalls.Load())
+	if out.err != nil || len(out.changes) != 0 || obs.timeoutCalls.Load() != 1 || obs.store.reads.Load() != testSpuriousWakeLast {
+		t.Fatalf("Changes=(%+v, %v) timeoutCalls=%d reads=%d; want empty, nil, 1, %d",
+			out.changes, out.err, obs.timeoutCalls.Load(), obs.store.reads.Load(), testSpuriousWakeLast)
 	}
 }
 
@@ -981,17 +1481,25 @@ func testSingleBudgetDeliversAfterWake(t *testing.T) {
 	done := startAsyncChanges(t.Context(), &wg, obs.book, 0)
 	_ = awaitInitialBookWait(t, obs)
 	assertObservedSpuriousWake(t, obs, testExpectedReads)
+	assertCommittedDeliveryAfterWake(t, obs, done)
+}
+
+func assertCommittedDeliveryAfterWake(t *testing.T, obs observedBook, done <-chan changesOutcome) {
+	t.Helper()
+	obs.store.allowed.Store(testExpectedReads + 1)
 	wantNote := notes.Note{ID: "NOTE-1", Text: "tea"}
-	publishDirectEntry(obs.book, entry{Request: notes.Request{Number: "A", Text: "tea"}, Note: wantNote})
+	obs.store.publish(entry{Request: notes.Request{Number: "A", Text: "tea"}, Note: wantNote})
 	out := readChangesOutcome(t, done, "Changes did not wake for committed entry after spurious wake")
-	if out.err != nil || !slices.Equal(out.changes, []notes.Change{{At: 1, Note: wantNote}}) || obs.timeoutCalls.Load() != 1 {
-		t.Fatalf("Changes = (%+v, %v), timeoutCalls = %d; want [{1 %+v}], nil, 1", out.changes, out.err, obs.timeoutCalls.Load(), wantNote)
+	wantChanges := []notes.Change{{At: 1, Note: wantNote}}
+	if out.err != nil || !slices.Equal(out.changes, wantChanges) || obs.timeoutCalls.Load() != 1 || obs.store.reads.Load() != testExpectedReads+1 {
+		t.Fatalf("Changes=(%+v, %v) timeoutCalls=%d reads=%d; want %+v, nil, 1, 3",
+			out.changes, out.err, obs.timeoutCalls.Load(), obs.store.reads.Load(), wantChanges)
 	}
 }
 
 func awaitInitialBookWait(t *testing.T, obs observedBook) waitHandle {
 	t.Helper()
-	awaitInt(t, obs.rereads, 1)
+	awaitReadsAtLeast(t, obs.store, 1)
 	wait := nextWait(t, obs.clock, testWaitBudget)
 	if got := obs.timeoutCalls.Load(); got != 1 {
 		t.Fatalf("timeout calls at initial wait = %d, want 1", got)
@@ -999,10 +1507,14 @@ func awaitInitialBookWait(t *testing.T, obs observedBook) waitHandle {
 	return wait
 }
 
-func assertObservedSpuriousWake(t *testing.T, obs observedBook, wantRead int) {
+func assertObservedSpuriousWake(t *testing.T, obs observedBook, wantRead int32) {
 	t.Helper()
-	pulseBookWake(obs.book)
-	awaitInt(t, obs.rereads, wantRead)
+	obs.store.allowed.Store(wantRead)
+	pulseStoreWake(obs.store.inner)
+	awaitReadsAtLeast(t, obs.store, wantRead)
+	if got := obs.store.reads.Load(); got != wantRead {
+		t.Fatalf("observed reread count = %d, want %d", got, wantRead)
+	}
 	if got := obs.timeoutCalls.Load(); got != 1 {
 		t.Fatalf("timeout calls after wake %d = %d, want 1", wantRead, got)
 	}
@@ -1011,24 +1523,179 @@ func assertObservedSpuriousWake(t *testing.T, obs observedBook, wantRead int) {
 	}
 }
 
-func pulseBookWake(b *book) {
-	b.pubMu.Lock()
-	close(b.state.changed)
-	b.state.changed = make(chan struct{})
-	b.pubMu.Unlock()
+func awaitReadsAtLeast(t *testing.T, store *observedStore, want int32) {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(t.Context(), testDeadline)
+	defer cancel()
+	for store.reads.Load() < want {
+		select {
+		case <-store.notify:
+		case <-waitCtx.Done():
+			t.Fatalf("timed out waiting for reread count %d (at %d)", want, store.reads.Load())
+		}
+	}
 }
 
-func publishDirectEntry(b *book, e entry) {
-	b.pubMu.Lock()
-	b.state.publish(e)
-	b.pubMu.Unlock()
+func pulseStoreWake(p *publishedBook) {
+	p.mu.Lock()
+	close(p.changed)
+	p.changed = make(chan struct{})
+	p.mu.Unlock()
+}
+
+type priorityStore struct {
+	inner  *publishedBook
+	reads  atomic.Int32
+	onRead func(int32)
+}
+
+func newPriorityStore(onRead func(int32)) *priorityStore {
+	p := &publishedBook{}
+	p.init(nil)
+	return &priorityStore{inner: p, onRead: onRead}
+}
+
+func (s *priorityStore) init(entries []entry) { s.inner.init(entries) }
+func (s *priorityStore) snapshot() notes.List { return s.inner.snapshot() }
+func (s *priorityStore) publish(e entry)      { s.inner.publish(e) }
+func (s *priorityStore) planWrite(r notes.Request) (notes.Note, notes.Result, bool) {
+	return s.inner.planWrite(r)
+}
+
+func (s *priorityStore) since(after notes.Position) ([]notes.Change, <-chan struct{}, error) {
+	n := s.reads.Add(1)
+	if s.onRead != nil {
+		s.onRead(n)
+	}
+	return s.inner.since(after)
+}
+
+// loom:tc LDT-065-REQ#TC-30
+func TestBookChangesCallerPriorityWins(t *testing.T) {
+	t.Run("entry canceled or expired wins over committed changes", testPriorityEntry)
+	t.Run("cancel or deadline during initial read wins over returned changes", testPriorityDuringInitialRead)
+	t.Run("both caller done and commit wake ready simultaneously", testPriorityBothReadyAtSelect)
+	t.Run("cancel or deadline during wake reread wins over committed changes", testPriorityDuringWakeReread)
+	t.Run("List honors canceled or expired caller context", testListCallerPriority)
+}
+
+func testPriorityEntry(t *testing.T) {
+	store := newPriorityStore(nil)
+	store.publish(entry{Request: notes.Request{Number: "A", Text: "tea"}, Note: notes.Note{ID: "NOTE-1", Text: "tea"}})
+	b := &book{store: store, timeout: context.WithTimeout}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if ch, err := b.Changes(canceled, 0, testWaitBudget); !errors.Is(err, context.Canceled) || len(ch) != 0 {
+		t.Fatalf("entry canceled Changes = (%+v, %v), want empty + %v", ch, err, context.Canceled)
+	}
+	expired := newControllableDeadline()
+	expired.expire()
+	if ch, err := b.Changes(expired, 0, testWaitBudget); !errors.Is(err, context.DeadlineExceeded) || len(ch) != 0 {
+		t.Fatalf("entry expired Changes = (%+v, %v), want empty + %v", ch, err, context.DeadlineExceeded)
+	}
+	if got := store.reads.Load(); got != 0 {
+		t.Fatalf("entry canceled/expired Changes read store %d times, want 0", got)
+	}
+}
+
+func testPriorityDuringInitialRead(t *testing.T) {
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	assertInitialReadPriority(cancelCtx, t, cancel, context.Canceled)
+	expired := newControllableDeadline()
+	assertInitialReadPriority(expired, t, expired.expire, context.DeadlineExceeded)
+}
+
+func assertInitialReadPriority(callerCtx context.Context, t *testing.T, endCaller func(), wantErr error) {
+	t.Helper()
+	store := newPriorityStore(func(n int32) {
+		if n == 1 {
+			endCaller()
+		}
+	})
+	store.publish(entry{Request: notes.Request{Number: "A", Text: "tea"}, Note: notes.Note{ID: "NOTE-1", Text: "tea"}})
+	b := &book{store: store, timeout: context.WithTimeout}
+	if ch, err := b.Changes(callerCtx, 0, 0); !errors.Is(err, wantErr) || len(ch) != 0 {
+		t.Fatalf("initial-read Changes = (%+v, %v), want empty + %v", ch, err, wantErr)
+	}
+}
+
+func testPriorityBothReadyAtSelect(t *testing.T) {
+	for range testPriorityTrials {
+		cancelCtx, cancel := context.WithCancel(t.Context())
+		assertBothReadySelectOutcome(cancelCtx, t, cancel, context.Canceled)
+		expired := newControllableDeadline()
+		assertBothReadySelectOutcome(expired, t, expired.expire, context.DeadlineExceeded)
+	}
+}
+
+func assertBothReadySelectOutcome(callerCtx context.Context, t *testing.T, endCaller func(), wantErr error) {
+	t.Helper()
+	store := newPriorityStore(nil)
+	clock := newFakeClock()
+	t.Cleanup(clock.expireAll)
+	b := &book{
+		store: store,
+		timeout: func(parent context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+			store.publish(entry{Request: notes.Request{Number: "A", Text: "tea"}, Note: notes.Note{ID: "NOTE-1", Text: "tea"}})
+			endCaller()
+			return clock.timeout(parent, d)
+		},
+	}
+	if ch, err := b.Changes(callerCtx, 0, testWaitBudget); !errors.Is(err, wantErr) || len(ch) != 0 {
+		t.Fatalf("both-ready Changes = (%+v, %v), want empty + %v", ch, err, wantErr)
+	}
+	if got := store.reads.Load(); got != 1 {
+		t.Fatalf("both-ready Changes reread store after caller ended: reads=%d, want 1", got)
+	}
+}
+
+func testPriorityDuringWakeReread(t *testing.T) {
+	cancelCtx, cancel := context.WithCancel(t.Context())
+	assertWakeRereadPriority(cancelCtx, t, cancel, context.Canceled)
+	expired := newControllableDeadline()
+	assertWakeRereadPriority(expired, t, expired.expire, context.DeadlineExceeded)
+}
+
+func assertWakeRereadPriority(callerCtx context.Context, t *testing.T, endCaller func(), wantErr error) {
+	t.Helper()
+	clock := newFakeClock()
+	var wg sync.WaitGroup
+	registerTeardown(t, &wg, clock)
+	store := newPriorityStore(func(n int32) {
+		if n == testExpectedReads {
+			endCaller()
+		}
+	})
+	done := startAsyncChanges(callerCtx, &wg, &book{store: store, timeout: clock.timeout}, 0)
+	_ = nextWait(t, clock, testWaitBudget)
+	store.publish(entry{Request: notes.Request{Number: "A", Text: "tea"}, Note: notes.Note{ID: "NOTE-1", Text: "tea"}})
+	out := readChangesOutcome(t, done, "wake-reread priority Changes did not return")
+	if !errors.Is(out.err, wantErr) || len(out.changes) != 0 {
+		t.Fatalf("wake-reread Changes = (%+v, %v), want empty + %v", out.changes, out.err, wantErr)
+	}
+}
+
+func testListCallerPriority(t *testing.T) {
+	store := newPriorityStore(nil)
+	store.publish(entry{Request: notes.Request{Number: "A", Text: "tea"}, Note: notes.Note{ID: "NOTE-1", Text: "tea"}})
+	b := &book{store: store, timeout: context.WithTimeout}
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	if list, err := b.List(canceled); !errors.Is(err, context.Canceled) || list.At != 0 || len(list.Notes) != 0 {
+		t.Fatalf("canceled List = (%+v, %v), want zero + %v", list, err, context.Canceled)
+	}
+	expired := newControllableDeadline()
+	expired.expire()
+	if list, err := b.List(expired); !errors.Is(err, context.DeadlineExceeded) || list.At != 0 || len(list.Notes) != 0 {
+		t.Fatalf("expired List = (%+v, %v), want zero + %v", list, err, context.DeadlineExceeded)
+	}
 }
 
 // loom:tc LDT-065-REQ#TC-28
 func TestFailedWorkChildPreservesTypedStartupCause(t *testing.T) {
 	dir := t.TempDir()
 	host := startControlledHost(t, hostConfig{
-		name: "demo", timeout: context.WithTimeout, lockFn: fileowner.Lock,
+		name: "demo", timeout: context.WithTimeout, lockFn: fileowner.Lock, newGate: newTurnGate,
 		rows: []Row{
 			InFile("Work", filepath.Join(dir, "missing", "work.notes"), ""),
 			InFile("Home", filepath.Join(dir, "home.notes"), ""),
@@ -1067,7 +1734,7 @@ func TestFromServerHealthPollUsesInjectedTimeoutAndRejectsNil(t *testing.T) {
 	t.Cleanup(srv.Close)
 	clock := newFakeClock()
 	host := startControlledHost(t, hostConfig{
-		name: "demo", timeout: clock.timeout, lockFn: fileowner.Lock,
+		name: "demo", timeout: clock.timeout, lockFn: fileowner.Lock, newGate: newTurnGate,
 		rows: []Row{FromServer("Shared", srv.URL, "", testPollEvery)},
 	})
 	t.Cleanup(clock.expireAll)
@@ -1096,25 +1763,131 @@ func assertPollDelayGate(t *testing.T, gate pollGate) {
 	}
 }
 
+type observeDeps struct {
+	health *observe.Health
+	meter  *observe.Meter
+}
+
+func newTestObserveDeps(t *testing.T) observeDeps {
+	t.Helper()
+	o := observe.New(nil)
+	t.Cleanup(func() { _ = o.Close(context.Background()) })
+	c, err := inject.NewContainer("deps", o.NewModule())
+	if err != nil {
+		t.Fatalf("new deps container: %v", err)
+	}
+	var deps observeDeps
+	runErr := c.Run(t.Context(), inject.Command{Name: "capture", Run: func(_ context.Context, h *observe.Health, m *observe.Meter) error {
+		deps = observeDeps{health: h, meter: m}
+		return nil
+	}})
+	if runErr != nil {
+		t.Fatalf("capture observe deps: %v", runErr)
+	}
+	return deps
+}
+
 func assertNilComponentRejections(t *testing.T, host *Host) {
+	t.Helper()
+	deps := newTestObserveDeps(t)
+	assertHostNilRejections(t, host)
+	assertJournalNilRejections(t, deps.health)
+	assertBookNilRejections(t, deps)
+	assertClientNilRejections(t, deps.health)
+	if err := TimingModule(nil).Err(); !errors.Is(err, inject.ErrNil) {
+		t.Fatalf("TimingModule(nil).Err() = %v, want %v", err, inject.ErrNil)
+	}
+}
+
+func assertHostNilRejections(t *testing.T, host *Host) {
 	t.Helper()
 	if err := host.Close(nil); !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
 		t.Fatalf("Close(nil) = %v, want %v", err, ErrNilComponent)
 	}
-	if _, err := startHost(t.Context(), hostConfig{name: "bad", lockFn: fileowner.Lock}); !errors.Is(err, ErrNilComponent) {
-		t.Fatalf("startHost(nil timeout) = %v, want %v", err, ErrNilComponent)
+	if err := host.Stop(nil, "Shared"); !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
+		t.Fatalf("Stop(nil) = %v, want %v", err, ErrNilComponent)
 	}
-	if _, err := startHost(t.Context(), hostConfig{name: "bad", timeout: context.WithTimeout}); !errors.Is(err, ErrNilComponent) {
-		t.Fatalf("startHost(nil locker) = %v, want %v", err, ErrNilComponent)
+	if err := host.Restart(nil, "Shared"); !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
+		t.Fatalf("Restart(nil) = %v, want %v", err, ErrNilComponent)
 	}
-	if _, err := newBook(nil, nil, nil); !errors.Is(err, ErrNilComponent) {
-		t.Fatalf("newBook(nil) = %v, want %v", err, ErrNilComponent)
+	assertStartHostNilConfigs(t)
+}
+
+func assertStartHostNilConfigs(t *testing.T) {
+	t.Helper()
+	valid := hostConfig{name: "bad", timeout: context.WithTimeout, lockFn: fileowner.Lock, newGate: newTurnGate}
+	if h, err := startHost(nil, valid); h != nil || !errors.Is(err, ErrNilComponent) { //nolint:staticcheck // testing nil context guard
+		t.Fatalf("startHost(nil ctx) = (%v, %v), want nil + %v", h, err, ErrNilComponent)
 	}
-	if _, err := newClient(clientOptions{}); !errors.Is(err, ErrNilComponent) {
-		t.Fatalf("newClient(empty) = %v, want %v", err, ErrNilComponent)
+	tests := []struct {
+		name string
+		cfg  hostConfig
+	}{
+		{name: "nil timeout", cfg: hostConfig{name: "bad", lockFn: fileowner.Lock, newGate: newTurnGate}},
+		{name: "nil locker", cfg: hostConfig{name: "bad", timeout: context.WithTimeout, newGate: newTurnGate}},
+		{name: "nil gate", cfg: hostConfig{name: "bad", timeout: context.WithTimeout, lockFn: fileowner.Lock}},
 	}
-	if err := TimingModule(nil).Err(); !errors.Is(err, inject.ErrNil) {
-		t.Fatalf("TimingModule(nil).Err() = %v, want %v", err, inject.ErrNil)
+	for _, tt := range tests {
+		if h, err := startHost(t.Context(), tt.cfg); h != nil || !errors.Is(err, ErrNilComponent) {
+			t.Fatalf("startHost(%s) = (%v, %v), want nil + %v", tt.name, h, err, ErrNilComponent)
+		}
+	}
+}
+
+func assertJournalNilRejections(t *testing.T, health *observe.Health) {
+	t.Helper()
+	handoff := &fileHandoff{path: filepath.Join(t.TempDir(), "j.notes")}
+	tests := []struct {
+		name string
+		opts journalOptions
+	}{
+		{name: "nil health", opts: journalOptions{handoff: handoff, wrapSink: fileSyncWriter}},
+		{name: "nil handoff", opts: journalOptions{health: health, wrapSink: fileSyncWriter}},
+		{name: "nil wrapSink", opts: journalOptions{health: health, handoff: handoff}},
+	}
+	for _, tt := range tests {
+		if j, err := newJournal(tt.opts); j != nil || !errors.Is(err, ErrNilComponent) {
+			t.Fatalf("newJournal(%s) = (%v, %v), want nil + %v", tt.name, j, err, ErrNilComponent)
+		}
+	}
+}
+
+func assertBookNilRejections(t *testing.T, deps observeDeps) {
+	t.Helper()
+	j := &journal{health: deps.health, handoff: &fileHandoff{path: "j"}, wrapSink: fileSyncWriter}
+	store, gate := newPublishedStore(), newTurnGate()
+	tests := []struct {
+		name string
+		opts bookOptions
+	}{
+		{name: "nil journal", opts: bookOptions{meter: deps.meter, timeout: context.WithTimeout, store: store, gate: gate}},
+		{name: "nil meter", opts: bookOptions{journal: j, timeout: context.WithTimeout, store: store, gate: gate}},
+		{name: "nil timeout", opts: bookOptions{journal: j, meter: deps.meter, store: store, gate: gate}},
+		{name: "nil store", opts: bookOptions{journal: j, meter: deps.meter, timeout: context.WithTimeout, gate: gate}},
+		{name: "nil gate", opts: bookOptions{journal: j, meter: deps.meter, timeout: context.WithTimeout, store: store}},
+	}
+	for _, tt := range tests {
+		if b, err := newBook(tt.opts); b != nil || !errors.Is(err, ErrNilComponent) {
+			t.Fatalf("newBook(%s) = (%v, %v), want nil + %v", tt.name, b, err, ErrNilComponent)
+		}
+	}
+}
+
+func assertClientNilRejections(t *testing.T, health *observe.Health) {
+	t.Helper()
+	httpClient := newRemoteHTTPClient()
+	tests := []struct {
+		name string
+		opts clientOptions
+	}{
+		{name: "nil health", opts: clientOptions{address: "http://127.0.0.1", every: testPollEvery, timeout: context.WithTimeout, http: httpClient}},
+		{name: "nil timeout", opts: clientOptions{address: "http://127.0.0.1", every: testPollEvery, health: health, http: httpClient}},
+		{name: "nil http", opts: clientOptions{address: "http://127.0.0.1", every: testPollEvery, health: health, timeout: context.WithTimeout}},
+	}
+	for _, tt := range tests {
+		if c, err := newClient(tt.opts); c != nil || !errors.Is(err, ErrNilComponent) {
+			t.Fatalf("newClient(%s) = (%v, %v), want nil + %v", tt.name, c, err, ErrNilComponent)
+		}
 	}
 }
 
@@ -1148,7 +1921,10 @@ func startHeldCall(wg *sync.WaitGroup, svc notes.Notes) <-chan errOutcome {
 	done := make(chan errOutcome, 1)
 	wg.Go(func() {
 		defer recoverErrOutcome(done)
-		_, err := svc.List(context.Background())
+		list, err := svc.List(context.Background())
+		if err == nil && (list.At != 0 || len(list.Notes) != 0) {
+			err = errors.New("unexpected non-empty held list")
+		}
 		done <- errOutcome{err: err}
 	})
 	return done
@@ -1159,6 +1935,24 @@ func startCloseCall(ctx context.Context, wg *sync.WaitGroup, host *Host) <-chan 
 	wg.Go(func() {
 		defer recoverErrOutcome(done)
 		done <- errOutcome{err: host.Close(ctx)}
+	})
+	return done
+}
+
+func startStopCall(ctx context.Context, wg *sync.WaitGroup, host *Host, instance string) <-chan errOutcome {
+	done := make(chan errOutcome, 1)
+	wg.Go(func() {
+		defer recoverErrOutcome(done)
+		done <- errOutcome{err: host.Stop(ctx, instance)}
+	})
+	return done
+}
+
+func startRestartCall(ctx context.Context, wg *sync.WaitGroup, host *Host, instance string) <-chan errOutcome {
+	done := make(chan errOutcome, 1)
+	wg.Go(func() {
+		defer recoverErrOutcome(done)
+		done <- errOutcome{err: host.Restart(ctx, instance)}
 	})
 	return done
 }
@@ -1219,23 +2013,19 @@ func awaitSignal(t *testing.T, ch <-chan struct{}, msg string) {
 	}
 }
 
-func awaitInt(t *testing.T, ch <-chan int, want int) {
-	t.Helper()
-	waitCtx, cancel := context.WithTimeout(t.Context(), testDeadline)
-	defer cancel()
-	select {
-	case got := <-ch:
-		if got != want {
-			t.Fatalf("observed reread count = %d, want %d", got, want)
-		}
-	case <-waitCtx.Done():
-		t.Fatalf("timed out waiting for reread count %d", want)
-	}
+type waitSpec struct {
+	limit time.Duration
+	msg   string
 }
 
 func readErrOutcome(t *testing.T, ch <-chan errOutcome, msg string) error {
 	t.Helper()
-	waitCtx, cancel := context.WithTimeout(t.Context(), testDeadline)
+	return readErrWithin(t, ch, waitSpec{limit: testDeadline, msg: msg})
+}
+
+func readErrWithin(t *testing.T, ch <-chan errOutcome, spec waitSpec) error {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(t.Context(), spec.limit)
 	defer cancel()
 	select {
 	case out := <-ch:
@@ -1244,14 +2034,19 @@ func readErrOutcome(t *testing.T, ch <-chan errOutcome, msg string) error {
 		}
 		return out.err
 	case <-waitCtx.Done():
-		t.Fatal(msg)
+		t.Fatal(spec.msg)
 		return nil
 	}
 }
 
 func readWriteOutcome(t *testing.T, ch <-chan writeOutcome, msg string) notes.Result {
 	t.Helper()
-	waitCtx, cancel := context.WithTimeout(t.Context(), testDeadline)
+	return readWriteWithin(t, ch, waitSpec{limit: testDeadline, msg: msg})
+}
+
+func readWriteWithin(t *testing.T, ch <-chan writeOutcome, spec waitSpec) notes.Result {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(t.Context(), spec.limit)
 	defer cancel()
 	select {
 	case out := <-ch:
@@ -1260,7 +2055,7 @@ func readWriteOutcome(t *testing.T, ch <-chan writeOutcome, msg string) notes.Re
 		}
 		return out.res
 	case <-waitCtx.Done():
-		t.Fatal(msg)
+		t.Fatal(spec.msg)
 		return notes.Result{}
 	}
 }
@@ -1311,8 +2106,8 @@ func openAndLockFile(t *testing.T, path string) *os.File {
 	if err != nil {
 		t.Fatalf("open %s: %v", path, err)
 	}
+	t.Cleanup(func() { _ = file.Close() })
 	if err := fileowner.Lock(file); err != nil {
-		_ = file.Close()
 		t.Fatalf("lock %s: %v", path, err)
 	}
 	return file
