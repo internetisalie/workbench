@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -51,6 +52,7 @@ func (f *fakeTimeout) timeout(parent context.Context, d time.Duration) (context.
 	f.mu.Unlock()
 	if closed {
 		expire()
+		return child, func() { cancel(context.Canceled) }
 	}
 	f.waits <- waitHandle{delay: d, expire: expire}
 	return child, func() { cancel(context.Canceled) }
@@ -219,7 +221,7 @@ func exerciseHeldShutdown(t *testing.T, wg *sync.WaitGroup, args heldServerArgs)
 	defer cancelRun()
 	runDone := startHeldServerRun(runCtx, wg, args)
 	clientDone := startHeldHTTPRequest(t, wg, args.listener.Addr().String())
-	waitChannel(t, args.entered, "handler did not enter")
+	awaitHeldEntry(t, heldEntryChannels{entered: args.entered, runDone: runDone, clientDone: clientDone})
 	cancelRun()
 	expireShutdownWait(t, args.clock)
 	assertClientInterrupted(t, clientDone)
@@ -269,16 +271,38 @@ func startHeldServerRun(ctx context.Context, wg *sync.WaitGroup, args heldServer
 }
 
 func gateHandler(next http.Handler, args heldServerArgs) http.Handler {
+	var enterOnce sync.Once
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer func() {
 			if args.order != nil {
 				args.order.add("handler-exit")
 			}
 		}()
-		close(args.entered)
+		enterOnce.Do(func() { close(args.entered) })
 		<-args.release
 		next.ServeHTTP(w, r)
 	})
+}
+
+type heldEntryChannels struct {
+	entered    <-chan struct{}
+	runDone    <-chan runOutcome
+	clientDone <-chan runOutcome
+}
+
+func awaitHeldEntry(t *testing.T, ch heldEntryChannels) {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(t.Context(), testWaitLimit)
+	defer cancel()
+	select {
+	case <-ch.entered:
+	case out := <-ch.runDone:
+		t.Fatalf("held server exited before handler entered: err=%v panic=%v", out.err, out.panicVal)
+	case out := <-ch.clientDone:
+		t.Fatalf("held client exited before handler entered: err=%v panic=%v", out.err, out.panicVal)
+	case <-waitCtx.Done():
+		t.Fatal("handler did not enter")
+	}
 }
 
 func startHeldHTTPRequest(t *testing.T, wg *sync.WaitGroup, addr string) <-chan runOutcome {
@@ -530,13 +554,33 @@ func testAdmittedBeforeCutoffDrainsBeforeHostClose(t *testing.T) {
 	tc := setupAdmittedDrainCase(t)
 	var wg sync.WaitGroup
 	t.Cleanup(wg.Wait)
+	release := closeOnceChan(t, tc.release)
 	runDone := startEarlyReturnWithAdmittedHandler(t, &wg, tc)
-	waitChannel(t, tc.entered, "admitted handler did not enter")
+	awaitAdmittedEntry(t, tc, runDone)
+	waitChannel(t, tc.shutdownHit, "server shutdown did not run")
 	if got := tc.host.closes.Load(); got != 0 {
 		t.Fatalf("host.Close ran %d times while admitted handler remained active", got)
 	}
-	tc.releaseFn()
+	release()
 	assertAdmittedDrainSettled(t, runDone, tc)
+}
+
+func awaitAdmittedEntry(t *testing.T, tc admittedDrainCase, runDone <-chan runOutcome) {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(t.Context(), testWaitLimit)
+	defer cancel()
+	select {
+	case <-tc.entered:
+	case <-tc.reqExited:
+		if err := readRunOutcome(t, tc.reqDone, "synthetic request exited without outcome"); err != nil {
+			t.Fatalf("admitted handler exited before entering: %v", err)
+		}
+		t.Fatal("admitted handler exited without entering")
+	case out := <-runDone:
+		t.Fatalf("server exited before admitted handler entered: err=%v panic=%v", out.err, out.panicVal)
+	case <-waitCtx.Done():
+		t.Fatal("admitted handler did not enter")
+	}
 }
 
 func assertAdmittedDrainSettled(t *testing.T, runDone <-chan runOutcome, tc admittedDrainCase) {
@@ -554,12 +598,13 @@ func assertAdmittedDrainSettled(t *testing.T, runDone <-chan runOutcome, tc admi
 }
 
 type admittedDrainCase struct {
-	host      *countingHost
-	order     *orderRecorder
-	entered   chan struct{}
-	release   chan struct{}
-	releaseFn func()
-	reqDone   chan runOutcome
+	host        *countingHost
+	order       *orderRecorder
+	entered     chan struct{}
+	release     chan struct{}
+	shutdownHit chan struct{}
+	reqExited   chan struct{}
+	reqDone     chan runOutcome
 }
 
 func setupAdmittedDrainCase(t *testing.T) admittedDrainCase {
@@ -567,14 +612,14 @@ func setupAdmittedDrainCase(t *testing.T) admittedDrainCase {
 	order := &orderRecorder{}
 	host := startTestHost(t)
 	host.order = order
-	release := make(chan struct{})
 	return admittedDrainCase{
-		host:      host,
-		order:     order,
-		entered:   make(chan struct{}),
-		release:   release,
-		releaseFn: closeOnceChan(t, release),
-		reqDone:   make(chan runOutcome, 1),
+		host:        host,
+		order:       order,
+		entered:     make(chan struct{}),
+		release:     make(chan struct{}),
+		shutdownHit: make(chan struct{}),
+		reqExited:   make(chan struct{}),
+		reqDone:     make(chan runOutcome, 1),
 	}
 }
 
@@ -594,26 +639,64 @@ func runEarlyAdmittedServer(runCtx context.Context, cancelRun context.CancelFunc
 	return runWithHost(runCtx, tc.host, func() (serveOptions, error) {
 		return serveOptions{
 			listener: noopListener{},
-			handler: http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
-				defer tc.order.add("handler-exit")
-				close(tc.entered)
-				<-tc.release
-			}),
-			timeout: context.WithTimeout,
+			handler:  makeAdmittedHandler(tc),
+			timeout:  context.WithTimeout,
 			newServer: func(_ context.Context, h http.Handler) httpServer {
-				return &cutoffServer{serveFn: func(net.Listener) error {
-					wg.Go(func() {
-						defer recoverRunOutcome(tc.reqDone)
-						_ = dispatchSyntheticRequest(h)
-						tc.reqDone <- runOutcome{}
-					})
-					<-tc.entered
-					cancelRun()
-					return http.ErrServerClosed
-				}}
+				return makeEarlyCutoffServer(runCtx, cancelRun, wg, earlyCutoffArgs{handler: h, tc: tc})
 			},
 		}, nil
 	})
+}
+
+func makeAdmittedHandler(tc admittedDrainCase) http.Handler {
+	var enterOnce sync.Once
+	return http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		defer tc.order.add("handler-exit")
+		enterOnce.Do(func() { close(tc.entered) })
+		<-tc.release
+	})
+}
+
+type earlyCutoffArgs struct {
+	handler http.Handler
+	tc      admittedDrainCase
+}
+
+func makeEarlyCutoffServer(runCtx context.Context, cancelRun context.CancelFunc, wg *sync.WaitGroup, args earlyCutoffArgs) httpServer {
+	var shutdownOnce sync.Once
+	return &cutoffServer{
+		serveFn: func(net.Listener) error {
+			startSyntheticRequest(wg, args.handler, args.tc)
+			awaitSyntheticEntryOrExit(runCtx, args.tc)
+			cancelRun()
+			return http.ErrServerClosed
+		},
+		shutdownFn: func(context.Context) error {
+			shutdownOnce.Do(func() { close(args.tc.shutdownHit) })
+			return nil
+		},
+	}
+}
+
+func startSyntheticRequest(wg *sync.WaitGroup, h http.Handler, tc admittedDrainCase) {
+	wg.Go(func() {
+		defer close(tc.reqExited)
+		defer recoverRunOutcome(tc.reqDone)
+		code := dispatchSyntheticRequest(h)
+		if code != http.StatusOK {
+			tc.reqDone <- runOutcome{err: fmt.Errorf("admitted synthetic request status = %d, want %d", code, http.StatusOK)}
+			return
+		}
+		tc.reqDone <- runOutcome{}
+	})
+}
+
+func awaitSyntheticEntryOrExit(runCtx context.Context, tc admittedDrainCase) {
+	select {
+	case <-tc.entered:
+	case <-tc.reqExited:
+	case <-runCtx.Done():
+	}
 }
 
 func assertLateDispatchRejected(t *testing.T, h http.Handler, nextCalls *atomic.Int32) {

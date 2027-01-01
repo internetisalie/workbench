@@ -64,6 +64,7 @@ func (f *fakeClock) timeout(parent context.Context, d time.Duration) (context.Co
 	f.mu.Unlock()
 	if closed {
 		expire()
+		return child, func() { cancel(context.Canceled) }
 	}
 	f.waits <- waitHandle{delay: d, expire: expire}
 	return child, func() { cancel(context.Canceled) }
@@ -883,6 +884,7 @@ func assertChangesCancelDuringStall(t *testing.T, wg *sync.WaitGroup, probe chan
 func assertChangesCallerDeadlineDuringStall(t *testing.T, wg *sync.WaitGroup, probe changesProbe) {
 	t.Helper()
 	caller := newControllableDeadline()
+	defer caller.expire()
 	done := startAsyncChanges(caller, wg, probe.svc, 1)
 	_ = nextWait(t, probe.clock, testWaitBudget)
 	caller.expire()
@@ -1171,59 +1173,186 @@ func startRemoteFixture(t *testing.T) remoteFixture {
 	}
 }
 
-type observingGate struct {
-	inner   channelGate
-	waiting chan struct{}
+type gateCallerKey struct{}
+
+func withGateCaller(ctx context.Context, name string) context.Context {
+	return context.WithValue(ctx, gateCallerKey{}, name)
 }
 
-func newObservingGate() *observingGate {
-	return &observingGate{
-		inner:   channelGate{busy: make(chan struct{}, 1)},
-		waiting: make(chan struct{}, 1),
+func gateCaller(ctx context.Context) string {
+	name, _ := ctx.Value(gateCallerKey{}).(string)
+	return name
+}
+
+type doneWatchContext struct {
+	deadline func() (time.Time, bool)
+	done     func() <-chan struct{}
+	err      func() error
+	value    func(any) any
+	onDone   func()
+}
+
+func (c doneWatchContext) Deadline() (time.Time, bool) { return c.deadline() }
+func (c doneWatchContext) Err() error                  { return c.err() }
+func (c doneWatchContext) Value(key any) any           { return c.value(key) }
+
+func (c doneWatchContext) Done() <-chan struct{} {
+	c.onDone()
+	return c.done()
+}
+
+type gateObserver struct {
+	inner    turnGate
+	mu       sync.Mutex
+	held     bool
+	acquired chan string
+	entered  chan string
+	waiting  chan string
+}
+
+func newGateObserver() *gateObserver {
+	return &gateObserver{
+		inner:    newTurnGate(),
+		acquired: make(chan string, testClockBuf),
+		entered:  make(chan string, testClockBuf),
+		waiting:  make(chan string, testClockBuf),
 	}
 }
 
-func (g *observingGate) Acquire(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+func (g *gateObserver) Acquire(ctx context.Context) error {
+	name := gateCaller(ctx)
+	callCtx := g.wrapWaitContext(ctx, name)
+	if err := g.inner.Acquire(callCtx); err != nil {
 		return err
 	}
-	select {
-	case g.inner.busy <- struct{}{}:
-		if err := ctx.Err(); err != nil {
-			<-g.inner.busy
-			return err
-		}
-		return nil
-	default:
-	}
-	select {
-	case g.waiting <- struct{}{}:
-	default:
-	}
-	return g.inner.Acquire(ctx)
+	g.mu.Lock()
+	g.held = true
+	notifyTag(g.acquired, name)
+	g.mu.Unlock()
+	return nil
 }
 
-func (g *observingGate) Release() { g.inner.Release() }
+func (g *gateObserver) wrapWaitContext(ctx context.Context, name string) context.Context {
+	g.mu.Lock()
+	held := g.held
+	g.mu.Unlock()
+	if !held || name == "" {
+		return ctx
+	}
+	notifyTag(g.entered, name)
+	var once sync.Once
+	return doneWatchContext{
+		deadline: ctx.Deadline,
+		done:     ctx.Done,
+		err:      ctx.Err,
+		value:    ctx.Value,
+		onDone:   func() { once.Do(func() { notifyTag(g.waiting, name) }) },
+	}
+}
+
+func (g *gateObserver) Release() {
+	g.mu.Lock()
+	g.held = false
+	g.mu.Unlock()
+	g.inner.Release()
+}
+
+func notifyTag(ch chan<- string, name string) {
+	if name == "" {
+		return
+	}
+	select {
+	case ch <- name:
+	default:
+	}
+}
+
+type tagWait struct {
+	ch    <-chan string
+	want  string
+	limit time.Duration
+	msg   string
+}
+
+func awaitTag(t *testing.T, wait tagWait) {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(t.Context(), wait.limit)
+	defer cancel()
+	select {
+	case got := <-wait.ch:
+		if got != wait.want {
+			t.Fatalf("%s: observed caller %q, want %q", wait.msg, got, wait.want)
+		}
+	case <-waitCtx.Done():
+		t.Fatalf("%s: timed out waiting for %q", wait.msg, wait.want)
+	}
+}
+
+func newContenderCtx(t *testing.T, cancelMode bool, tag string) (context.Context, func(), error) {
+	t.Helper()
+	if cancelMode {
+		ctx, cancel := context.WithCancel(t.Context())
+		return withGateCaller(ctx, tag), cancel, context.Canceled
+	}
+	caller := newControllableDeadline()
+	return withGateCaller(caller, tag), caller.expire, context.DeadlineExceeded
+}
+
+func awaitGateContender(t *testing.T, gate *gateObserver, tag string) {
+	t.Helper()
+	awaitTag(t, tagWait{ch: gate.entered, want: tag, limit: testDeadline, msg: tag + " did not reach held gate"})
+	awaitTag(t, tagWait{ch: gate.waiting, want: tag, limit: testContentionWait, msg: tag + " did not watch ctx.Done() in gate wait"})
+}
+
+type writerContendCase struct {
+	number     string
+	text       string
+	cancelMode bool
+}
+
+type slotContendCase struct {
+	op         string
+	cancelMode bool
+}
 
 // loom:tc LDT-065-REQ#TC-30
 func TestContendingWriteAndLifecycleHonorCancellation(t *testing.T) {
-	t.Run("contending writer honors cancel and deadline during stalled sync", testContendingWriterCancellation)
-	t.Run("contending Stop and Restart honor cancel and deadline while owner holds slot", testContendingSlotLifecycleCancellation)
+	t.Run("contending writer honors cancel during stalled sync", func(t *testing.T) {
+		runWriterContentionCase(t, writerContendCase{number: "C", text: "oat", cancelMode: true})
+	})
+	t.Run("contending writer honors deadline during stalled sync", func(t *testing.T) {
+		runWriterContentionCase(t, writerContendCase{number: "D", text: "rye", cancelMode: false})
+	})
+	t.Run("contending Restart honors cancel while owner holds slot", func(t *testing.T) {
+		runSlotContentionCase(t, slotContendCase{op: "Restart", cancelMode: true})
+	})
+	t.Run("contending Restart honors deadline while owner holds slot", func(t *testing.T) {
+		runSlotContentionCase(t, slotContendCase{op: "Restart", cancelMode: false})
+	})
+	t.Run("contending Stop honors cancel while owner holds slot", func(t *testing.T) {
+		runSlotContentionCase(t, slotContendCase{op: "Stop", cancelMode: true})
+	})
+	t.Run("contending Stop honors deadline while owner holds slot", func(t *testing.T) {
+		runSlotContentionCase(t, slotContendCase{op: "Stop", cancelMode: false})
+	})
 }
 
-type writerContention struct {
+type writerContenderTarget struct {
 	svc  notes.Notes
-	gate *observingGate
+	gate *gateObserver
+	spec writerContendCase
 }
 
-func testContendingWriterCancellation(t *testing.T) {
+func runWriterContentionCase(t *testing.T, spec writerContendCase) {
+	t.Helper()
 	target := setupGatedWriterContention(t)
 	var wg sync.WaitGroup
 	registerTeardown(t, &wg, target.check.clock)
 	release := closeOnce(t, target.check.release)
-	write1 := startAsyncWrite(t.Context(), &wg, target.svc, notes.Request{Number: "B", Text: "milk"})
+	write1 := startAsyncWrite(withGateCaller(t.Context(), "owner-write"), &wg, target.svc, notes.Request{Number: "B", Text: "milk"})
+	awaitTag(t, tagWait{ch: target.gate.acquired, want: "owner-write", limit: testDeadline, msg: "owner write did not acquire gate"})
 	awaitSignal(t, target.check.entered, "owner write did not enter stalled sync")
-	assertContendingWritersRefused(t, &wg, writerContention{svc: target.svc, gate: target.gate})
+	assertOneWriterContender(t, &wg, writerContenderTarget{svc: target.svc, gate: target.gate, spec: spec})
 	assertListAtOne(t, target.svc)
 	release()
 	assertOwnerAndFollowupWrites(t, target.svc, write1)
@@ -1231,18 +1360,18 @@ func testContendingWriterCancellation(t *testing.T) {
 
 type gatedWriterFixture struct {
 	svc   notes.Notes
-	gate  *observingGate
+	gate  *gateObserver
 	check stalledSyncCheck
 }
 
 func setupGatedWriterContention(t *testing.T) gatedWriterFixture {
 	t.Helper()
-	gate := newObservingGate()
+	gate := newGateObserver()
 	check := stalledSyncCheck{clock: newFakeClock(), entered: make(chan struct{}), release: make(chan struct{})}
 	return gatedWriterFixture{svc: startGatedWriterHost(t, gate, check), gate: gate, check: check}
 }
 
-func startGatedWriterHost(t *testing.T, gate *observingGate, check stalledSyncCheck) notes.Notes {
+func startGatedWriterHost(t *testing.T, gate *gateObserver, check stalledSyncCheck) notes.Notes {
 	t.Helper()
 	row := inFile("Work", localRowOptions{
 		path: filepath.Join(t.TempDir(), "work.notes"),
@@ -1263,34 +1392,16 @@ func startGatedWriterHost(t *testing.T, gate *observingGate, check stalledSyncCh
 	return svc
 }
 
-func assertContendingWritersRefused(t *testing.T, wg *sync.WaitGroup, target writerContention) {
+func assertOneWriterContender(t *testing.T, wg *sync.WaitGroup, target writerContenderTarget) {
 	t.Helper()
-	assertContendingWriterCancel(t, wg, target)
-	assertContendingWriterDeadline(t, wg, target)
-}
-
-func assertContendingWriterCancel(t *testing.T, wg *sync.WaitGroup, target writerContention) {
-	t.Helper()
-	cancelCtx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	done := startAsyncWrite(cancelCtx, wg, target.svc, notes.Request{Number: "C", Text: "oat"})
-	awaitSignal(t, target.gate.waiting, "contending cancel writer did not enter gate wait")
-	cancel()
-	want := notes.Result{Outcome: notes.Refused, Reason: context.Canceled.Error()}
-	if r := readWriteWithin(t, done, waitSpec{limit: testContentionWait, msg: "canceled contending writer blocked"}); r != want {
-		t.Fatalf("canceled writer = %+v, want %+v", r, want)
-	}
-}
-
-func assertContendingWriterDeadline(t *testing.T, wg *sync.WaitGroup, target writerContention) {
-	t.Helper()
-	caller := newControllableDeadline()
-	done := startAsyncWrite(caller, wg, target.svc, notes.Request{Number: "D", Text: "rye"})
-	awaitSignal(t, target.gate.waiting, "contending deadline writer did not enter gate wait")
-	caller.expire()
-	want := notes.Result{Outcome: notes.Refused, Reason: context.DeadlineExceeded.Error()}
-	if r := readWriteWithin(t, done, waitSpec{limit: testContentionWait, msg: "deadline contending writer blocked"}); r != want {
-		t.Fatalf("deadline writer = %+v, want %+v", r, want)
+	ctx, endCaller, wantErr := newContenderCtx(t, target.spec.cancelMode, "contend-write-"+target.spec.number)
+	defer endCaller()
+	done := startAsyncWrite(ctx, wg, target.svc, notes.Request{Number: target.spec.number, Text: target.spec.text})
+	awaitGateContender(t, target.gate, "contend-write-"+target.spec.number)
+	endCaller()
+	want := notes.Result{Outcome: notes.Refused, Reason: wantErr.Error()}
+	if r := readWriteWithin(t, done, waitSpec{limit: testContentionWait, msg: "ended contending writer blocked"}); r != want {
+		t.Fatalf("contending writer = %+v, want %+v", r, want)
 	}
 }
 
@@ -1310,30 +1421,42 @@ func assertOwnerAndFollowupWrites(t *testing.T, svc notes.Notes, write1 <-chan w
 	}
 }
 
+type slotContenderTarget struct {
+	tc   closeOverrunCase
+	gate *gateObserver
+	spec slotContendCase
+}
+
 type slotContention struct {
 	tc        closeOverrunCase
-	gate      *observingGate
 	heldDone  <-chan errOutcome
 	ownerStop <-chan errOutcome
 }
 
-func testContendingSlotLifecycleCancellation(t *testing.T) {
-	gate := newObservingGate()
+func runSlotContentionCase(t *testing.T, spec slotContendCase) {
+	t.Helper()
+	gate := newGateObserver()
 	tc := setupSlotContentionCase(t, gate)
 	var wg sync.WaitGroup
 	registerTeardown(t, &wg, tc.clock)
 	tc.releaseFn = closeOnce(t, tc.release)
-	heldDone := startHeldCall(&wg, Of(tc.host, "Work"))
-	awaitSignal(t, tc.entered, "held call did not enter")
-	exerciseSlotContention(t, &wg, slotContention{tc: tc, gate: gate, heldDone: heldDone})
+	exerciseSlotContention(t, &wg, slotContenderTarget{tc: tc, gate: gate, spec: spec})
 }
 
-func exerciseSlotContention(t *testing.T, wg *sync.WaitGroup, sc slotContention) {
+func exerciseSlotContention(t *testing.T, wg *sync.WaitGroup, target slotContenderTarget) {
 	t.Helper()
 	ownerCtx, cancelOwner := context.WithCancel(t.Context())
-	defer cancelOwner()
-	sc.ownerStop = startStopCall(ownerCtx, wg, sc.tc.host, "Work")
-	assertSlotContendersCanceled(t, wg, sc)
+	t.Cleanup(cancelOwner)
+	heldDone := startHeldCall(wg, Of(target.tc.host, "Work"))
+	awaitSignal(t, target.tc.entered, "held call did not enter")
+	ownerStop := startStopCall(withGateCaller(ownerCtx, "owner-stop"), wg, target.tc.host, "Work")
+	awaitTag(t, tagWait{ch: target.gate.acquired, want: "owner-stop", limit: testDeadline, msg: "owner Stop did not acquire slot gate"})
+	assertOneSlotContender(t, wg, target)
+	finishSlotContention(t, cancelOwner, slotContention{tc: target.tc, heldDone: heldDone, ownerStop: ownerStop})
+}
+
+func finishSlotContention(t *testing.T, cancelOwner context.CancelFunc, sc slotContention) {
+	t.Helper()
 	if got := sc.tc.stops.Load(); got != 0 {
 		t.Fatalf("Shutdown ran %d times while held call active", got)
 	}
@@ -1341,7 +1464,7 @@ func exerciseSlotContention(t *testing.T, wg *sync.WaitGroup, sc slotContention)
 	assertOwnerOverrunThenCleanSettle(t, sc)
 }
 
-func setupSlotContentionCase(t *testing.T, gate *observingGate) closeOverrunCase {
+func setupSlotContentionCase(t *testing.T, gate *gateObserver) closeOverrunCase {
 	t.Helper()
 	clock := newFakeClock()
 	provider := &heldProvider{
@@ -1357,23 +1480,23 @@ func setupSlotContentionCase(t *testing.T, gate *observingGate) closeOverrunCase
 	}
 }
 
-func assertSlotContendersCanceled(t *testing.T, wg *sync.WaitGroup, sc slotContention) {
+func assertOneSlotContender(t *testing.T, wg *sync.WaitGroup, target slotContenderTarget) {
 	t.Helper()
-	cancelCtx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	restartDone := startRestartCall(cancelCtx, wg, sc.tc.host, "Work")
-	awaitSignal(t, sc.gate.waiting, "contending Restart did not wait on slot gate")
-	cancel()
-	if err := readErrWithin(t, restartDone, waitSpec{limit: testContentionWait, msg: "canceled Restart blocked"}); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled Restart = %v, want %v", err, context.Canceled)
+	ctx, endCaller, wantErr := newContenderCtx(t, target.spec.cancelMode, "contend-"+target.spec.op)
+	defer endCaller()
+	done := startSlotOp(ctx, wg, target.tc.host, target.spec.op)
+	awaitGateContender(t, target.gate, "contend-"+target.spec.op)
+	endCaller()
+	if err := readErrWithin(t, done, waitSpec{limit: testContentionWait, msg: "ended contending " + target.spec.op + " blocked"}); !errors.Is(err, wantErr) {
+		t.Fatalf("contending %s = %v, want %v", target.spec.op, err, wantErr)
 	}
-	caller := newControllableDeadline()
-	stopDone := startStopCall(caller, wg, sc.tc.host, "Work")
-	awaitSignal(t, sc.gate.waiting, "contending Stop did not wait on slot gate")
-	caller.expire()
-	if err := readErrWithin(t, stopDone, waitSpec{limit: testContentionWait, msg: "deadline Stop blocked"}); !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("deadline Stop = %v, want %v", err, context.DeadlineExceeded)
+}
+
+func startSlotOp(ctx context.Context, wg *sync.WaitGroup, host *Host, op string) <-chan errOutcome {
+	if op == "Restart" {
+		return startRestartCall(ctx, wg, host, "Work")
 	}
+	return startStopCall(ctx, wg, host, "Work")
 }
 
 func assertOwnerOverrunThenCleanSettle(t *testing.T, sc slotContention) {
@@ -1600,8 +1723,10 @@ func testPriorityEntry(t *testing.T) {
 
 func testPriorityDuringInitialRead(t *testing.T) {
 	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	assertInitialReadPriority(cancelCtx, t, cancel, context.Canceled)
 	expired := newControllableDeadline()
+	defer expired.expire()
 	assertInitialReadPriority(expired, t, expired.expire, context.DeadlineExceeded)
 }
 
@@ -1630,6 +1755,7 @@ func testPriorityBothReadyAtSelect(t *testing.T) {
 
 func assertBothReadySelectOutcome(callerCtx context.Context, t *testing.T, endCaller func(), wantErr error) {
 	t.Helper()
+	defer endCaller()
 	store := newPriorityStore(nil)
 	clock := newFakeClock()
 	t.Cleanup(clock.expireAll)
@@ -1651,8 +1777,10 @@ func assertBothReadySelectOutcome(callerCtx context.Context, t *testing.T, endCa
 
 func testPriorityDuringWakeReread(t *testing.T) {
 	cancelCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
 	assertWakeRereadPriority(cancelCtx, t, cancel, context.Canceled)
 	expired := newControllableDeadline()
+	defer expired.expire()
 	assertWakeRereadPriority(expired, t, expired.expire, context.DeadlineExceeded)
 }
 
@@ -1727,7 +1855,10 @@ func TestFromServerHealthPollUsesInjectedTimeoutAndRejectsNil(t *testing.T) {
 	polled := make(chan struct{}, 4)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		hits.Add(1)
-		polled <- struct{}{}
+		select {
+		case polled <- struct{}{}:
+		default:
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"notes":[],"at":0}`))
 	}))
