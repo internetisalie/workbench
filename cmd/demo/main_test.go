@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -16,6 +19,7 @@ import (
 	"github.com/internetisalie/workbench/demo/notes/notestest"
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
+	"code.internetisalie.net/glimmer/inject/v2"
 	"github.com/bankai-tensei/gowaku/geom"
 	"github.com/bankai-tensei/gowaku/gowakutest"
 	"github.com/bankai-tensei/gowaku/input"
@@ -333,4 +337,103 @@ func TestPicture(t *testing.T) {
 	wait(tt, "NOTE-1 is in:", true)
 	tt.Unhover()
 	tt.SaveScreenshot(picturePath(t))
+}
+
+type failingWriter struct {
+	err   error
+	limit int
+}
+
+func (w failingWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	if w.limit >= 0 && len(p) > w.limit {
+		return w.limit, nil
+	}
+	return len(p), nil
+}
+
+// loom:tc LDT-065-REQ#TC-28
+func TestPrintPlanPlacementsAndWriteErrors(t *testing.T) {
+	t.Run("shared URL", func(t *testing.T) {
+		dir := t.TempDir()
+		s := settings{work: filepath.Join(dir, "work.notes"), home: filepath.Join(dir, "home.notes"), shared: offlineURL, every: every}
+		out := runValidPlan(t, s)
+		assertPlanContains(t, out, []string{`module "notes-timing" in "demo"`, `module "notes-file" in "demo/Work"`, `module "notes-file" in "demo/Home"`, `module "notes-server" in "demo/Shared"`})
+		assertNoFilesCreated(t, []string{s.work, s.home})
+	})
+	t.Run("shared file", func(t *testing.T) {
+		dir := t.TempDir()
+		s := settings{work: filepath.Join(dir, "work.notes"), home: filepath.Join(dir, "home.notes"), shared: filepath.Join(dir, "shared.notes"), every: every}
+		out := runValidPlan(t, s)
+		assertPlanContains(t, out, []string{`module "notes-timing" in "demo"`, `module "notes-file" in "demo/Work"`, `module "notes-file" in "demo/Home"`, `module "notes-file" in "demo/Shared"`})
+		assertNoFilesCreated(t, []string{s.work, s.home, s.shared})
+	})
+	t.Run("failing and short writers", testPrintPlanWriteFailures)
+}
+
+func runValidPlan(t *testing.T, s settings) string {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	if code := runPlan(&out, &errOut, s.table()); code != 0 {
+		t.Fatalf("runPlan exit = %d, stderr = %q", code, errOut.String())
+	}
+	if errOut.Len() != 0 {
+		t.Fatalf("unexpected stderr: %q", errOut.String())
+	}
+	return out.String()
+}
+
+func assertPlanContains(t *testing.T, text string, wants []string) {
+	t.Helper()
+	for _, want := range wants {
+		if !strings.Contains(text, want) {
+			t.Fatalf("plan missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func assertNoFilesCreated(t *testing.T, paths []string) {
+	t.Helper()
+	for _, path := range paths {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("plan created or found %s: %v", path, err)
+		}
+	}
+}
+
+const shortWriteBytes = 4
+
+func testPrintPlanWriteFailures(t *testing.T) {
+	s := files(t)
+	s.shared = offlineURL
+	writeErr := errors.New("broken pipe")
+	var errOut bytes.Buffer
+	if code := runPlan(failingWriter{err: writeErr}, &errOut, s.table()); code == 0 {
+		t.Fatal("runPlan with failing writer exited 0, want nonzero")
+	}
+	if !strings.Contains(errOut.String(), writeErr.Error()) {
+		t.Fatalf("stderr %q missing write cause %q", errOut.String(), writeErr.Error())
+	}
+	if err := printPlan(failingWriter{limit: shortWriteBytes}, s.table()); !errors.Is(err, io.ErrShortWrite) {
+		t.Fatalf("printPlan(short writer) = %v, want %v", err, io.ErrShortWrite)
+	}
+	if err := printPlan(nil, s.table()); !errors.Is(err, errNilPlanOutput) {
+		t.Fatalf("printPlan(nil) = %v, want %v", err, errNilPlanOutput)
+	}
+	assertPlanAndWriteErrorsJoined(t, writeErr)
+}
+
+func assertPlanAndWriteErrorsJoined(t *testing.T, writeErr error) {
+	t.Helper()
+	badRows := []supply.Row{
+		{Instance: work, Module: inject.NewModule("empty-work")},
+		{Instance: home, Module: inject.NewModule("empty-home")},
+		{Instance: shared, Module: inject.NewModule("empty-shared")},
+	}
+	err := printPlan(failingWriter{err: writeErr}, badRows)
+	if !errors.Is(err, inject.ErrMissing) || !errors.Is(err, writeErr) {
+		t.Fatalf("printPlan(bad plan + failing writer) = %v, want both %v and %v", err, inject.ErrMissing, writeErr)
+	}
 }

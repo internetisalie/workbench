@@ -121,7 +121,7 @@ More about links, since they cross from one extension into another:
 
 ## The demo
 
-- `notes`: a Go component that keeps short notes in a file. It runs **twice**, as "Work" and "Home", with the same service names and different files. A third, "Shared", is remote: a small server in a container of its own, reached through a client component with the same interface.
+- `notes`: a Go component that keeps short notes in a file. It runs **twice**, as "Work" and "Home", with the same service names and distinct underlying files protected by exclusive writer locks before any journal repair. Journal startup validates UTF-8, LF/CRLF framing and exact JSON fields before truncating a clean unterminated tail, and writes poison further appends after an uncertain write or sync until reopen. A third, "Shared", is remote: a small server in a container of its own, reached through a client component with the same interface. The server cancels serving on every `Serve` return, bounds HTTP shutdown to five seconds with forced connection close on timeout, and drains active handlers before closing the provider host.
 - The `notes` component, its server and its client live in this repository, under the demo. Glimmer gets only a small test version of its own, as much as its proofs need, including the command-line program of proof 13.
 - A Go extension that shows any of the three in a panel, with a count, and adds a note through the host.
 - A Lua extension that recognises `NOTE-12` in text and opens it, and has a panel of its own.

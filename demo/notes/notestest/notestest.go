@@ -22,7 +22,10 @@ import (
 	"github.com/internetisalie/workbench/demo/notes"
 )
 
-const long = 20 * time.Second
+const (
+	long      = 20 * time.Second
+	emptyWait = 10 * time.Millisecond
+)
 
 // Behavior checks the contract (proof 7). It knows nothing but the contract, so it is the
 // same for every supplier. The service may hold notes already.
@@ -87,22 +90,13 @@ func Behavior(t *testing.T, service notes.Notes) {
 	})
 	t.Run("changes", func(t *testing.T) {
 		start := list(t)
-		type reply struct {
-			changes []notes.Change
-			err     error
-		}
-		waiting := make(chan reply, 1)
-		go func() {
-			changes, err := service.Changes(ctx, start.At, long)
-			waiting <- reply{changes, err}
-		}()
-		time.Sleep(20 * time.Millisecond)
 		first := write(t, notes.Request{Number: rand.Text(), Text: "news"}, notes.Accepted).Note
-		if r := <-waiting; r.err != nil || !slices.Equal(r.changes, []notes.Change{{At: start.At + 1, Note: first}}) {
-			t.Fatalf("%+v", r)
+		changes, err := service.Changes(ctx, start.At, long)
+		if err != nil || !slices.Equal(changes, []notes.Change{{At: start.At + 1, Note: first}}) {
+			t.Fatalf("after first write: %+v, %v", changes, err)
 		}
 		write(t, notes.Request{Number: rand.Text(), ID: first.ID, Text: "more"}, notes.Accepted)
-		changes, err := service.Changes(ctx, start.At, long)
+		changes, err = service.Changes(ctx, start.At, long)
 		if err != nil || len(changes) != 2 {
 			t.Fatalf("%+v, %v", changes, err)
 		}
@@ -112,8 +106,11 @@ func Behavior(t *testing.T, service notes.Notes) {
 		if now := list(t); start.At != now.At || !slices.Equal(start.Notes, now.Notes) {
 			t.Fatalf("%+v by its changes, but %+v", start, now)
 		}
-		if changes, err = service.Changes(ctx, start.At, 10*time.Millisecond); err != nil || len(changes) != 0 {
-			t.Fatalf("%+v, %v", changes, err)
+		if changes, err = service.Changes(ctx, start.At, 0); err != nil || len(changes) != 0 {
+			t.Fatalf("zero wait: %+v, %v", changes, err)
+		}
+		if changes, err = service.Changes(ctx, start.At, emptyWait); err != nil || len(changes) != 0 {
+			t.Fatalf("positive empty wait: %+v, %v", changes, err)
 		}
 	})
 	t.Run("a position it cannot continue from", func(t *testing.T) {

@@ -14,9 +14,16 @@ import (
 // not know the host. If the instance is not running, or once it has stopped, every call
 // says so. A later instance of the same name is never reached.
 func Of(host *Host, instance string) notes.Notes {
+	if host == nil {
+		return borrowed{}
+	}
 	host.mu.Lock()
 	defer host.mu.Unlock()
-	return borrowed{host.handles[instance]}
+	slot := host.slots[instance]
+	if slot == nil {
+		return borrowed{}
+	}
+	return borrowed{handle: slot.handle}
 }
 
 type borrowed struct {
