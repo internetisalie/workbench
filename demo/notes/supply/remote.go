@@ -35,14 +35,24 @@ const (
 // whoever reaches it can read and write.
 func Handler(service notes.Notes) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET "+notesPath, func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+notesPath, serveList(service))
+	mux.HandleFunc("GET "+changesPath, serveChanges(service))
+	mux.HandleFunc("POST "+notesPath, serveWrite(service))
+	return mux
+}
+
+func serveList(service notes.Notes) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		list, err := service.List(r.Context())
 		if list.Notes == nil {
 			list.Notes = []notes.Note{} // so that a client can tell none from no answer
 		}
 		answer(w, list, err)
-	})
-	mux.HandleFunc("GET "+changesPath, func(w http.ResponseWriter, r *http.Request) {
+	}
+}
+
+func serveChanges(service notes.Notes) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		after, err := strconv.Atoi(r.FormValue("after"))
 		wait, waitErr := time.ParseDuration(r.FormValue("wait"))
 		if err = errors.Join(err, waitErr); err != nil {
@@ -54,16 +64,18 @@ func Handler(service notes.Notes) http.Handler {
 			changes = []notes.Change{}
 		}
 		answer(w, changes, err)
-	})
-	mux.HandleFunc("POST "+notesPath, func(w http.ResponseWriter, r *http.Request) {
+	}
+}
+
+func serveWrite(service notes.Notes) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		var request notes.Request
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&request); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		answer(w, service.Write(r.Context(), request), nil)
-	})
-	return mux
+	}
 }
 
 func answer(w http.ResponseWriter, value any, err error) {
@@ -148,7 +160,12 @@ type client struct {
 func (c *client) StartupContext(ctx context.Context) error {
 	c.watch.Go(func() {
 		defer recoverPoll(c.rpc.connection)
-		c.poll(ctx)
+		for ctx.Err() == nil {
+			_, _ = c.List(ctx) // what it finds goes to the health of the connection
+			pause, cancel := c.rpc.timeout(ctx, c.every)
+			<-pause.Done()
+			cancel()
+		}
 	})
 	return nil
 }
@@ -158,15 +175,6 @@ func (c *client) Shutdown() error {
 	c.watch.Wait()
 	c.rpc.http.CloseIdleConnections()
 	return nil
-}
-
-func (c *client) poll(ctx context.Context) {
-	for ctx.Err() == nil {
-		_, _ = c.List(ctx) // what it finds goes to the health of the connection
-		pause, cancel := c.rpc.timeout(ctx, c.every)
-		<-pause.Done()
-		cancel()
-	}
 }
 
 func recoverPoll(connection reporter) {

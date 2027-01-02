@@ -361,6 +361,30 @@ func unusableAnswers() []unusable {
 	return answers
 }
 
+func requireNoList(t *testing.T, service notes.Notes, given unusable) {
+	t.Helper()
+	if list, err := service.List(t.Context()); err == nil || list.Notes != nil || list.At != 0 {
+		t.Errorf("%d %q: list %+v, %v", given.status, given.body, list, err)
+	}
+}
+
+func requireNoChanges(t *testing.T, service notes.Notes, given unusable) {
+	t.Helper()
+	none := given.status == http.StatusOK && given.body == "[]" // no change is an answer
+	changes, err := service.Changes(t.Context(), 0, 0)
+	if (err == nil) != none || len(changes) != 0 || (changes != nil) != none {
+		t.Errorf("%d %q: changes %+v, %v", given.status, given.body, changes, err)
+	}
+}
+
+func requireUnknownWrite(t *testing.T, service notes.Notes, given unusable) {
+	t.Helper()
+	r := service.Write(t.Context(), notes.Request{Number: "1", Text: "x"})
+	if r.Outcome != notes.Unknown || r.Reason == "" || r.Note != (notes.Note{}) {
+		t.Errorf("%d %q: write %+v", given.status, given.body, r)
+	}
+}
+
 // An answer without sense is never taken for an empty list or for an outcome.
 //
 // loom:tc LDT-065-REQ#TC-12
@@ -368,18 +392,9 @@ func TestUnusableAnswers(t *testing.T) {
 	for _, given := range unusableAnswers() {
 		host := start(t, supply.FromServer("Shared", answering(t, given.status, given.body), "", every))
 		service := supply.Of(host, "Shared")
-		if list, err := service.List(t.Context()); err == nil || list.Notes != nil || list.At != 0 {
-			t.Errorf("%d %q: list %+v, %v", given.status, given.body, list, err)
-		}
-		none := given.status == http.StatusOK && given.body == "[]" // no change is an answer
-		changes, err := service.Changes(t.Context(), 0, 0)
-		if (err == nil) != none || len(changes) != 0 || (changes != nil) != none {
-			t.Errorf("%d %q: changes %+v, %v", given.status, given.body, changes, err)
-		}
-		r := service.Write(t.Context(), notes.Request{Number: "1", Text: "x"})
-		if r.Outcome != notes.Unknown || r.Reason == "" || r.Note != (notes.Note{}) {
-			t.Errorf("%d %q: %+v", given.status, given.body, r)
-		}
+		requireNoList(t, service, given)
+		requireNoChanges(t, service, given)
+		requireUnknownWrite(t, service, given)
 		state(t, host, "Shared", observe.Failed)
 	}
 }

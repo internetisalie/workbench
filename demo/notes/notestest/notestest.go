@@ -26,6 +26,8 @@ import (
 const (
 	long      = 20 * time.Second
 	emptyWait = 10 * time.Millisecond
+	// moreThanKept is one change more than a supplier keeps to continue from.
+	moreThanKept = 101
 )
 
 type behaviorCtx struct {
@@ -223,8 +225,8 @@ func behaviorTooOld(b behaviorCtx) {
 	if ch, err := b.service.Changes(b.t.Context(), before.At+1, 0); !errors.Is(err, notes.ErrTooOld) || len(ch) != 0 {
 		b.t.Fatalf("ahead: got (%+v, %v), want empty + %v", ch, err, notes.ErrTooOld)
 	}
-	added := make([]notes.Note, 0, 101)
-	for i := range 101 {
+	added := make([]notes.Note, 0, moreThanKept)
+	for i := range moreThanKept {
 		seen := expectedList(before, before.At+notes.Position(len(added)), added...)
 		added = append(added, behaviorAcceptedAdd(b, seen, notes.Request{Number: rand.Text(), Text: fmt.Sprint(i)}).Note)
 	}
@@ -258,38 +260,47 @@ func NewLine(t *testing.T, address string) *Line {
 	}
 	l := new(Line)
 	l.Restore()
-	proxy := &httputil.ReverseProxy{
+	server := httptest.NewServer(cuttable(l, &httputil.ReverseProxy{
 		// A kept connection to a server that was restarted would lose one more answer.
-		Transport:    &http.Transport{DisableKeepAlives: true},
-		Rewrite:      func(r *httputil.ProxyRequest) { r.SetURL(target) },
-		ErrorHandler: func(http.ResponseWriter, *http.Request, error) { panic(http.ErrAbortHandler) },
-		ModifyResponse: func(r *http.Response) error {
-			if r.Request.Method != http.MethodPost || !l.loseAnswer.CompareAndSwap(true, false) {
-				return nil
-			}
-			body, err := io.ReadAll(r.Body)
-			result := new(notes.Result)
-			if err = errors.Join(err, json.Unmarshal(body, result)); err != nil {
-				return fmt.Errorf("read the answer to lose: %w", err)
-			}
-			l.lost.Store(result)
-			l.Cut()
-			return errors.New("cut")
-		},
+		Transport:      &http.Transport{DisableKeepAlives: true},
+		Rewrite:        func(r *httputil.ProxyRequest) { r.SetURL(target) },
+		ErrorHandler:   func(http.ResponseWriter, *http.Request, error) { panic(http.ErrAbortHandler) },
+		ModifyResponse: losing(l),
+	}))
+	server.Config.ErrorLog = nil
+	t.Cleanup(func() { l.Cut(); server.Close() })
+	l.URL = server.URL
+	return l
+}
+
+// losing cuts l on the answer to a write, if l was asked to lose one.
+func losing(l *Line) func(*http.Response) error {
+	return func(r *http.Response) error {
+		if r.Request.Method != http.MethodPost || !l.loseAnswer.CompareAndSwap(true, false) {
+			return nil
+		}
+		body, err := io.ReadAll(r.Body)
+		result := new(notes.Result)
+		if err = errors.Join(err, json.Unmarshal(body, result)); err != nil {
+			return fmt.Errorf("read the answer to lose: %w", err)
+		}
+		l.lost.Store(result)
+		l.Cut()
+		return errors.New("cut")
 	}
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+}
+
+// cuttable serves through next until l is cut, and ends what is under way when it is.
+func cuttable(l *Line, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if l.cut.Load() {
 			panic(http.ErrAbortHandler)
 		}
 		ctx, cancel := context.WithCancel(r.Context())
 		defer cancel()
 		defer context.AfterFunc(l.context.Load(), cancel)()
-		proxy.ServeHTTP(w, r.WithContext(ctx))
-	}))
-	server.Config.ErrorLog = nil
-	t.Cleanup(func() { l.Cut(); server.Close() })
-	l.URL = server.URL
-	return l
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
 }
 
 // LoseNextAnswer cuts the line once the server has carried out the next write.

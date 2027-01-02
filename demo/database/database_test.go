@@ -185,16 +185,17 @@ func awaitWaiter(t *testing.T, owner *Owner) {
 	}
 }
 
-// loom:tc LDT-065-REQ#TC-20
-func TestAWaitingTransactionIsCancelled(t *testing.T) {
-	owner := open(t, filepath.Join(t.TempDir(), "notes.db"))
+// cancelledWaiter cancels a transaction of owner that waits behind a held one, and returns
+// the error it ended with.
+func cancelledWaiter(t *testing.T, owner *Owner) error {
+	t.Helper()
 	database := access(t, owner)
 	hold(t, database)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	ended := make(chan error, 1)
 	var waiting sync.WaitGroup
-	defer waiting.Wait()
+	t.Cleanup(waiting.Wait)
 	waiting.Go(func() {
 		ended <- database.Transact(ctx, func(*sql.Tx) error {
 			t.Error("ran beside the held transaction")
@@ -203,7 +204,13 @@ func TestAWaitingTransactionIsCancelled(t *testing.T) {
 	})
 	awaitWaiter(t, owner)
 	cancel()
-	if err := <-ended; !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnconfirmed) {
+	return <-ended
+}
+
+// loom:tc LDT-065-REQ#TC-20
+func TestAWaitingTransactionIsCancelled(t *testing.T) {
+	err := cancelledWaiter(t, open(t, filepath.Join(t.TempDir(), "notes.db")))
+	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnconfirmed) {
 		t.Fatalf("cancelled while waiting: %v", err)
 	}
 }

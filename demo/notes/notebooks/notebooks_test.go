@@ -113,14 +113,19 @@ func TestNotebooksKeepTheirOwnNumbersAndNotes(t *testing.T) {
 	path := file(t)
 	for range 2 { // the second time on the database as the first left it
 		owner, access := open(t, path)
-		api := provider(t, access)
-		work, home := checked{t: t, book: api.Book("work")}, checked{t: t, book: api.Book("home")}
-		work.write(notes.Request{Number: "A", Text: "tea"}, accepted("NOTE-1", "tea"))
-		home.write(notes.Request{Number: "A", Text: "milk"}, accepted("NOTE-1", "milk"))
-		work.holds(1, notes.Note{ID: "NOTE-1", Text: "tea"})
-		home.holds(1, notes.Note{ID: "NOTE-1", Text: "milk"})
+		requireOwnNumbers(t, provider(t, access))
 		shutdown(t, owner)
 	}
+}
+
+// requireOwnNumbers sends number A to both notebooks of api.
+func requireOwnNumbers(t *testing.T, api *notebooks.API) {
+	t.Helper()
+	work, home := checked{t: t, book: api.Book("work")}, checked{t: t, book: api.Book("home")}
+	work.write(notes.Request{Number: "A", Text: "tea"}, accepted("NOTE-1", "tea"))
+	home.write(notes.Request{Number: "A", Text: "milk"}, accepted("NOTE-1", "milk"))
+	work.holds(1, notes.Note{ID: "NOTE-1", Text: "tea"})
+	home.holds(1, notes.Note{ID: "NOTE-1", Text: "milk"})
 }
 
 // loom:tc LDT-065-REQ#TC-18
@@ -232,12 +237,23 @@ func holdOpen(t *testing.T, access *database.Access, inside func(*sql.Tx) error)
 	return release
 }
 
-// announced is access that closes calling when it is first asked for a transaction.
-func announced(access *database.Access, calling chan struct{}) transact {
+// announcing returns the notebook work on access, and a channel that is closed when that
+// notebook first asks for a transaction.
+func announcing(t *testing.T, access *database.Access) (notes.Notes, <-chan struct{}) {
+	t.Helper()
+	calling := make(chan struct{})
 	announce := sync.OnceFunc(func() { close(calling) })
-	return func(ctx context.Context, carry func(*sql.Tx) error) error {
+	store := transact(func(ctx context.Context, carry func(*sql.Tx) error) error {
 		announce()
 		return access.Transact(ctx, carry)
+	})
+	return build(t, store).Book("work"), calling
+}
+
+func requireAnswer(t *testing.T, answered <-chan notes.Result, want notes.Result) {
+	t.Helper()
+	if got := <-answered; got != want {
+		t.Fatalf("the waiting write: got %+v, want %+v", got, want)
 	}
 }
 
@@ -246,60 +262,90 @@ func cancelledWhileWaiting(t *testing.T, access *database.Access, request notes.
 	defer holdOpen(t, access, func(*sql.Tx) error { return nil })()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
-	calling := make(chan struct{})
-	waiting := build(t, announced(access, calling)).Book("work")
+	waiting, calling := announcing(t, access)
 	answered := writing(t, func() notes.Result { return waiting.Write(ctx, request) })
 	<-calling
 	cancel() // the held transaction has the only connection, so the write has not begun
-	if got, want := <-answered, refused("begin a transaction: context canceled"); got != want {
-		t.Fatalf("cancelled write: got %+v, want %+v", got, want)
-	}
+	requireAnswer(t, answered, refused("begin a transaction: context canceled"))
+}
+
+func numbered(i int) notes.Request {
+	return notes.Request{Number: fmt.Sprint(i), Text: fmt.Sprint("note ", i)}
 }
 
 // writeThroughBoth sends the same numbers through both notebooks at once and returns the
-// notes in the order of their IDs.
-func writeThroughBoth(t *testing.T, books [2]notes.Notes, numbers int) []notes.Note {
+// two answers to each.
+func writeThroughBoth(t *testing.T, books [2]notes.Notes, numbers int) [][2]notes.Result {
 	t.Helper()
 	answers := make([][2]notes.Result, numbers)
 	var running sync.WaitGroup
 	for i := range numbers {
 		for side, book := range books {
-			request := notes.Request{Number: fmt.Sprint(i), Text: fmt.Sprint("note ", i)}
-			running.Go(func() { answers[i][side] = book.Write(t.Context(), request) })
+			running.Go(func() { answers[i][side] = book.Write(t.Context(), numbered(i)) })
 		}
 	}
 	running.Wait()
-	stored := make([]notes.Note, numbers)
+	return answers
+}
+
+// placed requires that both answers to number i accept the same note, and returns it with
+// the place its ID gives it.
+func placed(t *testing.T, i int, answer [2]notes.Result) (notes.Note, int) {
+	t.Helper()
+	note := answer[0].Note
+	if answer[0] != accepted(note.ID, numbered(i).Text) || answer[1] != answer[0] {
+		t.Fatalf("number %d: %+v", i, answer)
+	}
+	var place int
+	if _, err := fmt.Sscanf(note.ID, "NOTE-%d", &place); err != nil {
+		t.Fatalf("number %d: ID %q: %v", i, note.ID, err)
+	}
+	return note, place
+}
+
+// inOrder returns the notes of answers in the order of their IDs, which have no gap.
+func inOrder(t *testing.T, answers [][2]notes.Result) []notes.Note {
+	t.Helper()
+	stored := make([]notes.Note, len(answers))
 	for i, answer := range answers {
-		note := answer[0].Note
-		if answer[0] != accepted(note.ID, fmt.Sprint("note ", i)) || answer[1] != answer[0] {
-			t.Fatalf("number %d: %+v", i, answer)
-		}
-		var place int
-		if _, err := fmt.Sscanf(note.ID, "NOTE-%d", &place); err != nil || place < 1 || place > numbers {
-			t.Fatalf("number %d: ID %q", i, note.ID)
+		note, place := placed(t, i, answer)
+		if place < 1 || place > len(stored) || stored[place-1] != (notes.Note{}) {
+			t.Fatalf("number %d: ID %q among %d", i, note.ID, len(stored))
 		}
 		stored[place-1] = note
 	}
 	return stored
 }
 
-// loom:tc LDT-065-REQ#TC-33
-func TestTwoDatabasesOnOneFile(t *testing.T) {
-	path := file(t)
-	_, first := open(t, path)
-	_, second := open(t, path)
-	books := [2]notes.Notes{provider(t, first).Book("work"), provider(t, second).Book("work")}
-	stored := writeThroughBoth(t, books, 50)
-	checked{t: t, book: books[0]}.holds(50, stored...)
+// requireAdditions requires that the changes of book are the additions of stored.
+func requireAdditions(t *testing.T, book notes.Notes, stored []notes.Note) {
+	t.Helper()
 	want := make([]notes.Change, len(stored))
 	for i, note := range stored {
 		want[i] = notes.Change{At: notes.Position(i + 1), Note: note}
 	}
-	changes, err := books[1].Changes(t.Context(), 0, 0)
+	changes, err := book.Changes(t.Context(), 0, 0)
 	if err != nil || !slices.Equal(changes, want) {
 		t.Fatalf("changes: got (%+v, %v), want %+v", changes, err, want)
 	}
+}
+
+// twoDatabases opens one new file twice.
+func twoDatabases(t *testing.T) (first, second *database.Access) {
+	t.Helper()
+	path := file(t)
+	_, first = open(t, path)
+	_, second = open(t, path)
+	return first, second
+}
+
+// loom:tc LDT-065-REQ#TC-33
+func TestTwoDatabasesOnOneFile(t *testing.T) {
+	first, second := twoDatabases(t)
+	books := [2]notes.Notes{provider(t, first).Book("work"), provider(t, second).Book("work")}
+	stored := inOrder(t, writeThroughBoth(t, books, 50))
+	checked{t: t, book: books[0]}.holds(50, stored...)
+	requireAdditions(t, books[1], stored)
 }
 
 // uncommittedNote adds a note as a transaction that has not ended would leave it.
@@ -310,23 +356,26 @@ func uncommittedNote(t *testing.T) func(*sql.Tx) error {
 	}
 }
 
+// heldElsewhere holds a transaction with a first note in one database of a new file until
+// release is called, and returns another database of that file.
+func heldElsewhere(t *testing.T) (other *database.Access, release func()) {
+	t.Helper()
+	first, second := twoDatabases(t)
+	provider(t, first)
+	return second, holdOpen(t, first, uncommittedNote(t))
+}
+
 // loom:tc LDT-065-REQ#TC-33
 func TestAWriteWaitsForTheOtherTransaction(t *testing.T) {
-	path := file(t)
-	_, first := open(t, path)
-	_, second := open(t, path)
-	provider(t, first)
-	release := holdOpen(t, first, uncommittedNote(t))
-	calling := make(chan struct{})
-	behind := build(t, announced(second, calling)).Book("work")
-	request := notes.Request{Number: "B", Text: "milk"}
-	answered := writing(t, func() notes.Result { return behind.Write(t.Context(), request) })
+	second, release := heldElsewhere(t)
+	behind, calling := announcing(t, second)
+	answered := writing(t, func() notes.Result {
+		return behind.Write(t.Context(), notes.Request{Number: "B", Text: "milk"})
+	})
 	<-calling
 	release()
 	// NOTE-2 says that the second read the notebook only after the first had committed.
-	if got, want := <-answered, accepted("NOTE-2", "milk"); got != want {
-		t.Fatalf("the second write: got %+v, want %+v", got, want)
-	}
+	requireAnswer(t, answered, accepted("NOTE-2", "milk"))
 }
 
 type reply struct {
@@ -423,12 +472,19 @@ func TestAWaitEndsWithItsContext(t *testing.T) {
 	})
 }
 
-// A failed read is an error, never an empty notebook.
-func TestAFailedReadGivesNoList(t *testing.T) {
+// closedNotebook returns a notebook with one note whose database has been shut down.
+func closedNotebook(t *testing.T) notes.Notes {
+	t.Helper()
 	owner, access := open(t, file(t))
 	work := provider(t, access).Book("work")
 	checked{t: t, book: work}.write(notes.Request{Number: "A", Text: "tea"}, accepted("NOTE-1", "tea"))
 	shutdown(t, owner)
+	return work
+}
+
+// A failed read is an error, never an empty notebook.
+func TestAFailedReadGivesNoList(t *testing.T) {
+	work := closedNotebook(t)
 	if list, err := work.List(t.Context()); err == nil || list.Notes != nil || list.At != 0 {
 		t.Fatalf("list: %+v, %v", list, err)
 	}
