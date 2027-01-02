@@ -27,6 +27,8 @@ linters:
           files:
             - "${base-path}/demo/notes/supply/*.go"
             - "${base-path}/cmd/notes-server/*.go"
+            - "${base-path}/demo/database/*.go"
+            - "${base-path}/demo/notes/notebooks/*.go"
           deny:
             - pkg: github.com/bankai-tensei/gowaku$
               desc: keep the window in cmd/demo
@@ -42,6 +44,25 @@ linters:
               desc: compose the Notes panel in cmd/demo
             - pkg: github.com/internetisalie/workbench/demo/notes/noteslua$
               desc: compose the Notes script in cmd/demo
+        public-providers:
+          files:
+            - "${base-path}/demo/database/*.go"
+            - "${base-path}/demo/notes/notebooks/*.go"
+          deny:
+            - pkg: code.internetisalie.net/glimmer$
+              desc: keep these packages checkable without private modules
+            - pkg: code.internetisalie.net/glimmer/
+              desc: keep these packages checkable without private modules
+        database-driver:
+          files:
+            - "${base-path}/*.go"
+            - "${base-path}/**/*.go"
+            - "!${base-path}/demo/database/*.go"
+          deny:
+            - pkg: modernc.org/sqlite$
+              desc: reach SQLite through demo/database
+            - pkg: modernc.org/sqlite/
+              desc: reach SQLite through demo/database
     forbidigo:
       forbid:
         - pattern: '^logger\.(Debug|Info|Warn|Error)f$'

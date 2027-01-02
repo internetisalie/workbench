@@ -473,16 +473,22 @@ func unsaved(t *testing.T) *closing {
 	s.shared = served.URL
 	d.host = start(t, s.table()...)
 	supply.Of(d.host, work).Write(t.Context(), notes.Request{Number: "1", Text: "mine"})
+	d.c = &closer{w: loaded(t, d.host, s), after: func() <-chan time.Time { return d.cut }, stderr: d.said}
+	d.edit(t)
+	return d
+}
+
+// loaded is a workbench with the extensions of the demo.
+func loaded(t *testing.T, host *supply.Host, s settings) *workbench.Workbench {
+	t.Helper()
 	w := workbench.New(t.Context(), welcome{})
 	t.Cleanup(w.Close)
-	for _, ext := range extensions(context.Background(), w, d.host, s) {
+	for _, ext := range extensions(context.Background(), w, host, s) {
 		if err := w.Load(ext); err != nil {
 			t.Fatal(err)
 		}
 	}
-	d.c = &closer{w: w, after: func() <-chan time.Time { return d.cut }, stderr: d.said}
-	d.edit(t)
-	return d
+	return w
 }
 
 // edit changes a note of Work, and two of Shared while the first save of those is held.
@@ -502,7 +508,7 @@ func (d *closing) edit(t *testing.T) {
 	tt.Tap("Close Work")
 	tt.Tap(shared)
 	edit("NOTE-1 one", "NOTE-1", "A")
-	tt.WaitUntil(func() bool { return len(d.gate.asked) == 1 }, 0)
+	d.gate.asked <- <-d.gate.asked // the first save of Shared is held by now, and still to be answered
 	tt.Type("B")
 	edit("NOTE-2 two", "NOTE-2", "X")
 	tt.Tap("Close " + shared)
@@ -545,21 +551,25 @@ func TestClosingTheWindowWaitsForWorkers(t *testing.T) {
 	})
 }
 
+// texts are those of the notes of instance.
+func texts(t *testing.T, host *supply.Host, instance string) (all []string) {
+	t.Helper()
+	for _, note := range list(t, host, instance).Notes {
+		all = append(all, note.Text)
+	}
+	return all
+}
+
 // Closing the window sends each waiting text once, before the suppliers stop.
 func TestClosingTheWindowSavesWhatIsUnsaved(t *testing.T) {
-	texts := func(t *testing.T, host *supply.Host, instance string) (all []string) {
-		for _, note := range list(t, host, instance).Notes {
-			all = append(all, note.Text)
-		}
-		return all
-	}
 	for name, c := range map[string]struct {
 		lost, slow bool
 		stored     []string
+		reported   string
 	}{
-		"saved":             {false, false, []string{"oneAB", "twoX"}},
-		"the last one lost": {true, false, []string{"oneAB", "two"}},
-		"past ten seconds":  {false, true, []string{"oneAB", "twoX"}},
+		"saved":             {lost: false, slow: false, stored: []string{"oneAB", "twoX"}, reported: ""},
+		"the last one lost": {lost: true, slow: false, stored: []string{"oneAB", "two"}, reported: "release of \"Shared\": not known to be saved:\nNOTE-2: \"twoX\""},
+		"past ten seconds":  {lost: false, slow: true, stored: []string{"oneAB", "twoX"}, reported: errOverrun.Error()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := unsaved(t)
@@ -581,8 +591,79 @@ func TestClosingTheWindowSavesWhatIsUnsaved(t *testing.T) {
 			if got := texts(t, d.host, work); !slices.Equal(got, []string{"mine!"}) {
 				t.Fatalf("Work has %q", got)
 			}
-			if errors.Is(d.c.err, errOverrun) != c.slow || !c.slow && d.c.err != nil || len(d.said) != 0 {
-				t.Fatalf("closing returned %v, said %d more", d.c.err, len(d.said))
+			if got := message(d.c.err); got != c.reported || errors.Is(d.c.err, errOverrun) != c.slow || len(d.said) != 0 {
+				t.Fatalf("closing returned %q, want %q, and said %d more", got, c.reported, len(d.said))
+			}
+		})
+	}
+}
+
+// message is what main prints of err, before it exits with status 1. Without an err it prints
+// nothing and exits with status 0.
+func message(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// onALine is Shared with one note on a server, and the demo's settings to reach it over a
+// line that can be cut.
+func onALine(t *testing.T) (*supply.Host, *notestest.Line, settings) {
+	t.Helper()
+	server := start(t, supply.InFile("Server", filepath.Join(t.TempDir(), "notes"), ""))
+	supply.Of(server, "Server").Write(t.Context(), notes.Request{Number: "0", Text: "one"})
+	served := httptest.NewServer(supply.Handler(supply.Of(server, "Server")))
+	line := notestest.NewLine(t, served.URL)
+	t.Cleanup(func() { line.Cut(); served.CloseClientConnections(); served.Close() })
+	s := files(t)
+	s.shared = line.URL
+	return server, line, s
+}
+
+// Closing the window says what a server that is down did not take, and nothing if all is saved.
+func TestClosingTheWindowSaysWhatIsNotSaved(t *testing.T) {
+	edit := func(tt *gowakutest.Tester) {
+		tt.Tap("NOTE-1 one")
+		tt.Tap("Text of NOTE-1")
+		tt.Key(input.KeyEnd, input.ModControl)
+		tt.Type(" more")
+	}
+	add := func(tt *gowakutest.Tester) {
+		tt.Tap("New note")
+		tt.Type("two")
+		tt.Tap("Add note")
+	}
+	const header = "release of \"Shared\": not known to be saved:\n"
+	for name, c := range map[string]struct {
+		down     bool
+		do       []func(*gowakutest.Tester)
+		reported string
+		stored   []string
+	}{
+		"an edit, the server down":       {down: true, do: []func(*gowakutest.Tester){edit}, reported: header + `NOTE-1: "one more"`, stored: []string{"one"}},
+		"an added note, the server down": {down: true, do: []func(*gowakutest.Tester){add}, reported: header + `a new note: "two"`, stored: []string{"one"}},
+		"nothing unsaved":                {down: false, do: []func(*gowakutest.Tester){edit, add}, reported: "", stored: []string{"one more", "two"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, line, s := onALine(t)
+			said := make(told, 4)
+			demo := &closer{w: loaded(t, start(t, s.table()...), s), after: func() <-chan time.Time { return nil }, stderr: said}
+			tt := gowakutest.New(t, demo.app().Home, gowakutest.Options{Width: 1200, Height: 760, Fonts: [][]byte{goregular.TTF}})
+			tt.Tap(shared)
+			wait(tt, "NOTE-1 one", true)
+			if c.down {
+				line.Cut()
+			}
+			for _, do := range c.do {
+				do(tt)
+			}
+			demo.app().OnClose()
+			if got := message(demo.err); got != c.reported || len(said) != 0 {
+				t.Fatalf("closing returned %q, want %q, and said %d more", got, c.reported, len(said))
+			}
+			if stored := texts(t, server, "Server"); !slices.Equal(stored, c.stored) {
+				t.Fatalf("the server has %q, want %q", stored, c.stored)
 			}
 		})
 	}

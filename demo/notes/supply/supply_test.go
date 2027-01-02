@@ -16,7 +16,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/internetisalie/workbench/demo/database"
 	"github.com/internetisalie/workbench/demo/notes"
+	"github.com/internetisalie/workbench/demo/notes/notebooks"
 	"github.com/internetisalie/workbench/demo/notes/notestest"
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
@@ -72,12 +74,41 @@ func state(t *testing.T, host *supply.Host, instance string, want observe.State)
 	}
 }
 
+// serveDatabase runs a server on a notebook of a new database.
+func serveDatabase(t *testing.T) (address string) {
+	t.Helper()
+	owner, err := database.New(database.Config{Path: filepath.Join(t.TempDir(), "shared.db")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := owner.Shutdown(); err != nil {
+			t.Error(err)
+		}
+	})
+	access, err := database.Borrow(owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	api, err := notebooks.New(access)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := api.StartupContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	served := httptest.NewServer(supply.Handler(api.Book("shared")))
+	t.Cleanup(served.Close)
+	return served.URL
+}
+
 // Proof 7. The integration test repeats it with a server in a container.
 func TestBehavior(t *testing.T) {
 	address, _ := serve(t, "127.0.0.1:0", file(t))
 	for name, row := range map[string]supply.Row{
-		"in this process": supply.InFile("Tested", file(t), ""),
-		"from a server":   supply.FromServer("Tested", address, "", every),
+		"in this process":               supply.InFile("Tested", file(t), ""),
+		"from a server":                 supply.FromServer("Tested", address, "", every),
+		"from a server with a database": supply.FromServer("Tested", serveDatabase(t), "", every),
 	} {
 		t.Run(name, func(t *testing.T) {
 			host := start(t, row)
@@ -295,22 +326,88 @@ func TestServerWithoutItsStore(t *testing.T) {
 	}
 }
 
+// answering runs a server that answers everything with one status and body.
+func answering(t *testing.T, status int, body string) (address string) {
+	t.Helper()
+	served := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = io.WriteString(w, body)
+	}))
+	t.Cleanup(served.Close)
+	return served.URL
+}
+
+type unusable struct {
+	status int
+	body   string
+}
+
+// unusableAnswers returns what no operation can use, but for the empty list of changes.
+func unusableAnswers() []unusable {
+	answers := []unusable{{status: http.StatusInternalServerError, body: "broken"}}
+	for _, body := range []string{
+		"", "null", "{}", "[]", "[{}]", "hello", `{"outcome":"accepted"}`, `{"outcome":"refused"}`,
+		`{"outcome":"maybe","reason":"x"}`, `{"notes":[{}]}`,
+		`{"notes":[{"id":"NOTE-1","text":"a"}],"at":1`, // broken JSON
+		`{"notes":[{"id":"NOTE-1","text":"a"},{"id":"NOTE-2"}],"at":2}`,
+		`[{"at":1,"note":{"id":"NOTE-1","text":"a"}},{"at":2,"note":{"id":"NOTE-2"}}]`,
+		`{"outcome":"accepted","note":{"id":"NOTE-1"}}`,
+		`[{"at":1,"note":{"id":"NOTE-1","text":"a"}},{"at":3,"note":{"id":"NOTE-2","text":"b"}}]`, // a gap
+	} {
+		answers = append(answers, unusable{status: http.StatusOK, body: body})
+	}
+	return answers
+}
+
+func requireNoList(t *testing.T, service notes.Notes, given unusable) {
+	t.Helper()
+	if list, err := service.List(t.Context()); err == nil || list.Notes != nil || list.At != 0 {
+		t.Errorf("%d %q: list %+v, %v", given.status, given.body, list, err)
+	}
+}
+
+func requireNoChanges(t *testing.T, service notes.Notes, given unusable) {
+	t.Helper()
+	none := given.status == http.StatusOK && given.body == "[]" // no change is an answer
+	changes, err := service.Changes(t.Context(), 0, 0)
+	if (err == nil) != none || len(changes) != 0 || (changes != nil) != none {
+		t.Errorf("%d %q: changes %+v, %v", given.status, given.body, changes, err)
+	}
+}
+
+func requireUnknownWrite(t *testing.T, service notes.Notes, given unusable) {
+	t.Helper()
+	r := service.Write(t.Context(), notes.Request{Number: "1", Text: "x"})
+	if r.Outcome != notes.Unknown || r.Reason == "" || r.Note != (notes.Note{}) {
+		t.Errorf("%d %q: write %+v", given.status, given.body, r)
+	}
+}
+
 // An answer without sense is never taken for an empty list or for an outcome.
 func TestUnusableAnswers(t *testing.T) {
-	for _, body := range []string{"", "null", "{}", "[]", "[{}]", "hello", `{"outcome":"accepted"}`, `{"outcome":"refused"}`, `{"outcome":"maybe","reason":"x"}`, `{"notes":[{}]}`} {
-		served := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, body) }))
-		t.Cleanup(served.Close)
-		host := start(t, supply.FromServer("Shared", served.URL, "", every))
+	for _, given := range unusableAnswers() {
+		host := start(t, supply.FromServer("Shared", answering(t, given.status, given.body), "", every))
 		service := supply.Of(host, "Shared")
-		if list, err := service.List(t.Context()); err == nil || list.Notes != nil {
-			t.Errorf("%q: list %+v, %v", body, list, err)
-		}
-		if changes, err := service.Changes(t.Context(), 0, 0); (err == nil) != (body == "[]") || len(changes) != 0 {
-			t.Errorf("%q: changes %+v, %v", body, changes, err)
-		}
-		if r := service.Write(t.Context(), notes.Request{Number: "1", Text: "x"}); r.Outcome != notes.Unknown || r.Reason == "" {
-			t.Errorf("%q: %+v", body, r)
-		}
+		requireNoList(t, service, given)
+		requireNoChanges(t, service, given)
+		requireUnknownWrite(t, service, given)
 		state(t, host, "Shared", observe.Failed)
 	}
+}
+
+func TestPositionNoLongerKept(t *testing.T) {
+	served := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/notes/changes" {
+			w.WriteHeader(http.StatusGone)
+			return
+		}
+		_, _ = io.WriteString(w, `{"notes":[],"at":0}`)
+	}))
+	t.Cleanup(served.Close)
+	host := start(t, supply.FromServer("Shared", served.URL, "", every))
+	changes, err := supply.Of(host, "Shared").Changes(t.Context(), 0, 0)
+	if !errors.Is(err, notes.ErrTooOld) || errors.Is(err, notes.ErrUnreachable) || changes != nil {
+		t.Fatalf("changes %+v, %v", changes, err)
+	}
+	state(t, host, "Shared", observe.Ready)
 }

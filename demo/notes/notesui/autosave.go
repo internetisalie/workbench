@@ -62,10 +62,15 @@ func (a *autosave) unanswered() bool {
 	return false
 }
 
+// isSaved reports whether the text that the note id has of its own is known to be saved.
+func (a *autosave) isSaved(id string) bool {
+	return a.edits[id].result.Outcome == workbench.Accepted && !slices.Contains(a.waiting, id)
+}
+
 // listRead lets the fields of the notes that are saved follow the list again.
 func (a *autosave) listRead() {
 	for id, e := range a.edits {
-		if e.result.Outcome == workbench.Accepted && !slices.Contains(a.waiting, id) {
+		if a.isSaved(id) {
 			a.saved[id] = e.text
 			delete(a.edits, id)
 		}
@@ -76,7 +81,7 @@ func (a *autosave) listRead() {
 func (a *autosave) status(note notes.Note) string {
 	e := a.edits[note.ID]
 	if e == nil {
-		if text, ok := a.saved[note.ID]; ok && text == note.Text {
+		if a.saved[note.ID] == note.Text {
 			return "Saved"
 		}
 		return ""
@@ -126,11 +131,11 @@ func (x *extension) send() {
 	x.panel.SubmitAlways(r)
 }
 
-// beforeClose sends what waits, and reports whether a save has no answer yet.
+// beforeClose sends what waits, and reports whether a save or a new note has no answer yet.
 func (x *extension) beforeClose() bool {
 	if !x.saves.closing {
 		x.saves.closing = true
 		x.send()
 	}
-	return x.saves.unanswered()
+	return x.saves.unanswered() || x.adding.unanswered()
 }

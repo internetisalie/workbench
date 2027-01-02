@@ -15,10 +15,12 @@ require (
 	github.com/internetisalie/golua v0.5.0-internetisalie.8
 	github.com/yuin/goldmark v1.8.8
 	golang.org/x/image v0.47.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (
 	github.com/arnodel/strftime v0.1.6 // indirect
+	github.com/dustin/go-humanize v1.1.0 // indirect
 	github.com/ebitengine/purego v0.11.3 // indirect
 	github.com/go-ozzo/ozzo-validation/v4 v4.7.0 // indirect
 	github.com/go-text/typesetting v0.3.5 // indirect
@@ -27,6 +29,8 @@ require (
 	github.com/hako/durafmt v0.0.0-20210608085754-5c1018a4e16b // indirect
 	github.com/lmittmann/tint v1.2.1 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
+	github.com/ncruces/go-strftime v1.1.0 // indirect
+	github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec // indirect
 	github.com/samber/lo v1.53.0 // indirect
 	github.com/samber/mo v1.17.0 // indirect
 	github.com/samber/slog-common v0.22.0 // indirect
@@ -37,4 +41,7 @@ require (
 	golang.org/x/exp v0.0.0-20260508232706-74f9aab9d74a // indirect
 	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
+	modernc.org/libc v1.80.1 // indirect
+	modernc.org/mathutil v1.7.1 // indirect
+	modernc.org/memory v1.12.1 // indirect
 )

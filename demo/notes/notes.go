@@ -1,5 +1,5 @@
 // Package notes is the contract of the demo's service: short notes with IDs such as
-// NOTE-12. It does not say where they are kept; package supply has the ways to do that.
+// NOTE-12.
 package notes
 
 import (

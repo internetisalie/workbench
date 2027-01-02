@@ -235,8 +235,14 @@ func replace(tt *gowakutest.Tester, field, text string) {
 	tt.Type(text)
 }
 
+// called waits until m was asked n times to write. A call posts nothing to the window, so
+// WaitUntil alone can miss it until its time is up.
 func called(tt *gowakutest.Tester, m *memory, n int) {
-	tt.WaitUntil(func() bool { return len(m.calls()) == n }, 0)
+	for end := time.Now().Add(10 * time.Second); len(m.calls()) != n && time.Now().Before(end); {
+		tt.Pump() // the window sends the next save once it has the answer to the last
+		time.Sleep(time.Millisecond)
+	}
+	tt.WaitUntil(func() bool { return len(m.calls()) == n }, time.Nanosecond) // fails the test if not
 }
 
 func lacks(tt *gowakutest.Tester, label string) {
@@ -425,9 +431,8 @@ func TestCloseSendsTheTextBehindAnUncertainSave(t *testing.T) {
 	replace(tt, "Text of NOTE-1", "tea")
 	wait(tt, "Save uncertain")
 	replace(tt, "Text of NOTE-1", "milk")
-	w.Close()
-	if err := workbench.Drain(t.Context(), w); err != nil {
-		t.Fatal(err)
+	if got, want := closed(t, w), unsavedOfWork+`NOTE-1: "milk"`; got != want {
+		t.Fatalf("closing said %q, want %q", got, want)
 	}
 	if got, want := texts(m.calls()), []string{"NOTE-1 tea", "NOTE-1 milk"}; !slices.Equal(got, want) {
 		t.Fatalf("asked %q, want %q", got, want)
