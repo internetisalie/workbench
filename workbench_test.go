@@ -967,13 +967,10 @@ func TestCloseJoinsWhatStartedAndStartsNothingElse(t *testing.T) {
 	t.Run("at the same time", func(t *testing.T) {
 		w, h := hold(t)
 		close(h.release)
-		asked := make(chan struct{})
-		go func() {
-			defer close(asked)
-			h.load.Go(h.work)
-		}()
+		var asking sync.WaitGroup
+		asking.Go(func() { h.load.Go(h.work) })
 		w.Close()
-		<-asked
+		asking.Wait()
 		if err := workbench.Drain(t.Context(), w); err != nil || h.started.Load() != h.stopped.Load() {
 			t.Fatalf("%d started, %d returned, %v", h.started.Load(), h.stopped.Load(), err)
 		}

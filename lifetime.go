@@ -64,20 +64,45 @@ func (q *queue) drop() {
 type lifetime struct {
 	ctx     context.Context // of requests and loadings
 	cancel  context.CancelFunc
-	closing bool       // Close was called; for the window's goroutine
-	mu      sync.Mutex // guards sealed and additions to workers
+	closing bool // Close was called; for the window's goroutine
+	crew
+}
+
+// crew counts the workers until no more can start and none runs.
+type crew struct {
+	mu      sync.Mutex // guards sealed, running and additions to workers
 	sealed  bool
+	running int
 	workers sync.WaitGroup
 	drained chan struct{} // closed once admission is sealed and every worker has returned
 }
 
 // start runs fn, which must not panic, on a goroutine that Drain waits for. Once admission
 // is sealed, fn does not run.
-func (l *lifetime) start(fn func()) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if !l.sealed {
-		l.workers.Go(fn)
+func (c *crew) start(fn func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.sealed {
+		return
+	}
+	c.running++
+	c.workers.Go(func() {
+		defer c.leave()
+		fn()
+	})
+}
+
+func (c *crew) leave() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.running--
+	c.rest()
+}
+
+// rest tells Drain once nothing runs and nothing can start. The caller holds mu.
+func (c *crew) rest() {
+	if c.sealed && c.running == 0 {
+		close(c.drained)
 	}
 }
 
@@ -85,12 +110,9 @@ func (l *lifetime) start(fn func()) {
 func (l *lifetime) seal() {
 	l.mu.Lock()
 	l.sealed = true
+	l.rest()
 	l.mu.Unlock()
 	l.cancel()
-	go func() {
-		l.workers.Wait()
-		close(l.drained)
-	}()
 }
 
 // settle runs the window's queue until no loading waits for an answer before it ends.

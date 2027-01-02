@@ -284,7 +284,7 @@ type ledger struct {
 	answer chan struct{}
 
 	mu        sync.Mutex
-	read      notes.List    // what readers see
+	read      notes.List // what readers see
 	published []notes.Change
 	written   []notes.Change // accepted and not yet published
 }

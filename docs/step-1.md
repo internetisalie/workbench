@@ -57,7 +57,7 @@ Both are components with a private container and registry. The extension is the 
 - **State.** Every service has a health state, such as starting, ready, unreachable or stopped. A panel shows it. Unreachable is never shown as an empty list.
 - **Outcome.** An effect is accepted, refused or unknown. Unknown happens when the answer of a remote service is lost. It carries its own operation number, and asking again uses that same number, the same content and the same provider. The same number with other content is refused. Refused speaks of one attempt only: an operation that was once unknown stays unknown until an attempt with the same number is accepted, and a failed connection counts as unknown. An embedded store keeps operation numbers together with its notes, so that asking again after a restart gives the recorded result and stores nothing twice.
 - **Changes.** The interface hands out a list with its position and then every change after it, so that an embedded and a remote service are followed in the same way and a reconnect misses nothing. If the position is too old, the service says so and the client starts from a new list.
-- **Lifetime.** The product starts and stops an embedded service. For a remote one it owns only the client; quitting never stops the server.
+- **Lifetime.** The product starts and stops an embedded service. For a remote one it owns only the client; quitting never stops the server. Closing the window comes first: what is unsaved is sent once, and all that still runs is waited for, before the product stops a service. After ten seconds of that the product says that the shutdown is incomplete, goes on waiting and exits with an error.
 - **No silent switch.** If the chosen provider is away, the feature says so. The workbench never falls back to the other kind, and changing the choice never moves an effect that is under way.
 
 An embedded service may need another one. The product passes it a narrow interface; it does not matter which kind stands behind it.
@@ -111,10 +111,10 @@ More about links, since they cross from one extension into another:
 
 ## Rules
 
-- **An extension asks, the host acts.** Anything with an effect outside the window is a request with a fixed target. The host checks that the target is still the one shown, does it once and reports accepted, refused or unknown. An unknown result is never retried by itself. Going somewhere is such a request too: the host opens the owning panel at exactly that record, also when the panel was closed, and changes nothing about the record by doing so.
+- **An extension asks, the host acts.** Anything with an effect outside the window is a request with a fixed target. The host checks that the target is still the one shown, does it once and reports accepted, refused or unknown. An unknown result is never retried by itself. While a request for a target waits for its answer, there is no second one for that target. A result leaves by itself only if it is accepted and the opening of the panel that asked is still shown; every other one stays in its panel until the user dismisses it. Going somewhere is such a request too: the host opens the owning panel at exactly that record, also when the panel was closed, and changes nothing about the record by doing so.
 - **No lookup across instances.** A missing service is an error in that component, also when another one has a service of the same name.
-- **A late result never changes the view.** A result carries the load and the panel it was asked for. If either is gone, the update of the view is dropped. The outcome of an effect is not: it is kept outside the panel and is there when the panel is opened again.
-- **A failing extension is contained.** Its panel says what failed; the rest works on.
+- **A late result never changes the view.** A result carries the load and the panel it was asked for. If either is gone, the update of the view is dropped. The outcome of an effect is not: it is kept outside the panel and is there when the panel is opened again, until the user dismisses it.
+- **A failing extension is contained.** Its panel says what failed; the rest works on. Its loading ends: its commands, links and counts are gone, and no code of it runs again.
 - **No product words** in the workbench or the component host.
 - **One way to resolve.** Which provider stands behind a service is decided in one table in the product. The component host extends what Glimmer has (container, start and stop) and does not bring a second way to look things up; where it needs one, that is written down as a gap in Glimmer.
 - **The plan can be read before anything starts:** for each service, what will supply it, why it was chosen and what is missing.
@@ -123,7 +123,7 @@ More about links, since they cross from one extension into another:
 
 - `notes`: a Go component that keeps short notes in a file. It runs **twice**, as "Work" and "Home", with the same service names and different files. A third, "Shared", is remote: a small server in a container of its own, reached through a client component with the same interface.
 - The `notes` component, its server and its client live in this repository, under the demo. Glimmer gets only a small test version of its own, as much as its proofs need, including the command-line program of proof 13.
-- A Go extension that shows any of the three in a panel, with a count, and adds a note through the host.
+- A Go extension that shows any of the three in a panel, with a count, and adds and edits notes through the host. An edited text saves by itself, one note at a time; the panel says whether it is saved, and there is no Save button.
 - A Lua extension that recognises `NOTE-12` in text and opens it, and has a panel of its own.
 
 ## Proof
@@ -191,7 +191,7 @@ The result is reviewed independently before anything depends on it. Step 2 puts 
 - In Glimmer, branch from the newest version tag. Follow that repository's own instructions, layout, lint and tests. Open a draft pull request; never push to `main`, never tag.
 - In the workbench, work on branches and open pull requests; merge nothing. This page is `docs/step-1.md` there; correct it where the work shows it to be wrong, and say so in the pull request.
 - The workbench is public. No Glimmer source, no private repository content and no credentials go into its files, commits or pull requests.
-- Go modules: `github.com/bankai-tensei/gowaku` is replaced by `github.com/internetisalie/gowaku` at `v0.3.1-0.20261225120006-954caf34ec12`; the Lua runtime is `github.com/internetisalie/golua` at `v0.5.0-internetisalie.7`; `code.internetisalie.net/glimmer` is replaced by the attached folder, `code.internetisalie.net/containers` by `github.com/internetisalie/containers` at `v0.10.0`. Gowaku's Markdown is a module of its own and needs its own line: `github.com/bankai-tensei/gowaku/markdown` is replaced by `github.com/internetisalie/gowaku/markdown` at the same version as Gowaku. Go 1.27.3 or newer, which both of them ask for, and `CGO_ENABLED=0`.
+- Go modules: `github.com/bankai-tensei/gowaku` is replaced by `github.com/internetisalie/gowaku` at `v0.3.1-0.20261225120006-954caf34ec12`; the Lua runtime is `github.com/internetisalie/golua` at `v0.5.0-internetisalie.8`; `code.internetisalie.net/glimmer` is replaced by the attached folder, `code.internetisalie.net/containers` by `github.com/internetisalie/containers` at `v0.10.0`. Gowaku's Markdown is a module of its own and needs its own line: `github.com/bankai-tensei/gowaku/markdown` is replaced by `github.com/internetisalie/gowaku/markdown` at the same version as Gowaku. Go 1.27.3 or newer, which both of them ask for, and `CGO_ENABLED=0`.
 - Keep it small. Prefer deleting to adding, and no feature that no proof needs.
 - After each pull request, stop and write five lines: what holds, what surprised you, what is next. Go on without waiting unless one of the stop conditions applies.
 - Report what you saw, not what should be true. A proof that was not run is named as not run.

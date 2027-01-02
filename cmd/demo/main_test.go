@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -389,22 +390,16 @@ func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // release answers each write with what through says until closed is closed, and returns
 // what was asked.
-func (g *gate) release(closed <-chan struct{}, through func(text string) bool) <-chan []string {
-	done := make(chan []string, 1)
-	go func() {
-		var asked []string
-		for {
-			select {
-			case text := <-g.asked:
-				asked = append(asked, text)
-				g.through <- through(text)
-			case <-closed:
-				done <- asked
-				return
-			}
+func (g *gate) release(closed <-chan struct{}, through func(text string) bool) (asked []string) {
+	for {
+		select {
+		case text := <-g.asked:
+			asked = append(asked, text)
+			g.through <- through(text)
+		case <-closed:
+			return asked
 		}
-	}()
-	return done
+	}
 }
 
 // told is what was written to it, one write at a time.
@@ -474,12 +469,14 @@ func (d *closing) edit(t *testing.T) {
 }
 
 // close closes the window, and returns what Shared was asked to write meanwhile.
-func (d *closing) close(through func(text string) bool) []string {
+func (d *closing) close(through func(text string) bool) (asked []string) {
 	closed := make(chan struct{})
-	done := d.gate.release(closed, through)
+	var releasing sync.WaitGroup
+	releasing.Go(func() { asked = d.gate.release(closed, through) })
 	d.c.app().OnClose()
 	close(closed)
-	return <-done
+	releasing.Wait()
+	return asked
 }
 
 // Closing the window sends each waiting text once, before the suppliers stop.

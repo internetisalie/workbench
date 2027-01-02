@@ -50,7 +50,7 @@ func New(ctx context.Context, home gowaku.Widget) *Workbench {
 	w := &Workbench{home: home, secret: rand.Text(),
 		history:  history{requests: map[panelID][]*request{}, values: map[settingID]any{}},
 		queue:    queue{posted: make(chan struct{}, 1)},
-		lifetime: lifetime{drained: make(chan struct{})},
+		lifetime: lifetime{crew: crew{drained: make(chan struct{})}},
 	}
 	w.ctx, w.cancel = context.WithCancel(ctx)
 	_ = w.Load(settingsExtension(w)) // a failure shows in its panel, like any other
