@@ -22,112 +22,184 @@ import (
 	"github.com/internetisalie/workbench/demo/notes"
 )
 
-const long = 20 * time.Second
+const (
+	long      = 20 * time.Second
+	emptyWait = 10 * time.Millisecond
+)
+
+type behaviorCtx struct {
+	t       *testing.T
+	service notes.Notes
+}
 
 // Behavior checks the contract (proof 7). It knows nothing but the contract, so it is the
 // same for every supplier. The service may hold notes already.
 func Behavior(t *testing.T, service notes.Notes) {
-	ctx := t.Context()
-	write := func(t *testing.T, r notes.Request, want notes.Outcome) notes.Result {
-		t.Helper()
-		result := service.Write(ctx, r)
-		if result.Outcome != want {
-			t.Fatalf("%+v: %+v, want %s", r, result, want)
-		}
-		if (result.Reason == "") != (want == notes.Accepted) {
-			t.Fatalf("%+v: reason %q", r, result.Reason)
-		}
-		return result
-	}
-	list := func(t *testing.T) notes.List {
-		t.Helper()
-		l, err := service.List(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return l
-	}
+	t.Run("add and change", func(t *testing.T) { behaviorAddAndChange(behaviorCtx{t: t, service: service}) })
+	t.Run("a number counts once", func(t *testing.T) { behaviorIdempotentNumber(behaviorCtx{t: t, service: service}) })
+	t.Run("refusals", func(t *testing.T) { behaviorRefusals(behaviorCtx{t: t, service: service}) })
+	t.Run("changes", func(t *testing.T) { behaviorChanges(behaviorCtx{t: t, service: service}) })
+	t.Run("a position it cannot continue from", func(t *testing.T) { behaviorTooOld(behaviorCtx{t: t, service: service}) })
+}
 
-	t.Run("add and change", func(t *testing.T) {
-		before := list(t)
-		note := write(t, notes.Request{Number: rand.Text(), Text: "one"}, notes.Accepted).Note
-		if l := list(t); l.At != before.At+1 || !slices.Contains(l.Notes, notes.Note{ID: note.ID, Text: "one"}) {
-			t.Fatalf("%+v after %+v", l, before)
+func assertListEqual(b behaviorCtx, got, want notes.List) {
+	b.t.Helper()
+	if got.At != want.At || !slices.Equal(got.Notes, want.Notes) {
+		b.t.Fatalf("list = %+v, want %+v", got, want)
+	}
+}
+
+func behaviorAcceptedAdd(b behaviorCtx, before notes.List, r notes.Request) notes.Result {
+	b.t.Helper()
+	res := b.service.Write(b.t.Context(), r)
+	if res.Outcome != notes.Accepted || res.Reason != "" || res.Note.ID == "" || res.Note.Text != r.Text {
+		b.t.Fatalf("add %+v: got %+v, want accepted with non-empty ID, text %q, empty reason", r, res, r.Text)
+	}
+	if slices.ContainsFunc(before.Notes, func(n notes.Note) bool { return n.ID == res.Note.ID }) {
+		b.t.Fatalf("add %+v: reused existing note ID %q from %+v", r, res.Note.ID, before.Notes)
+	}
+	return res
+}
+
+func behaviorAcceptedEdit(b behaviorCtx, r notes.Request) notes.Result {
+	b.t.Helper()
+	res := b.service.Write(b.t.Context(), r)
+	want := notes.Result{Outcome: notes.Accepted, Note: notes.Note{ID: r.ID, Text: r.Text}}
+	if res != want {
+		b.t.Fatalf("edit %+v: got %+v, want %+v", r, res, want)
+	}
+	return res
+}
+
+func behaviorRefused(b behaviorCtx, r notes.Request, wantReason string) {
+	b.t.Helper()
+	res := b.service.Write(b.t.Context(), r)
+	if res.Outcome != notes.Refused || res.Note != (notes.Note{}) || strings.TrimSpace(res.Reason) == "" {
+		b.t.Fatalf("refused %+v: got %+v, want refused with empty note and non-blank reason", r, res)
+	}
+	if wantReason != "" && res.Reason != wantReason {
+		b.t.Fatalf("refused %+v: reason = %q, want %q", r, res.Reason, wantReason)
+	}
+}
+
+func expectedList(base notes.List, at notes.Position, tail ...notes.Note) notes.List {
+	return notes.List{Notes: slices.Concat(base.Notes, tail), At: at}
+}
+
+func absentNoteID(existing []notes.Note) string {
+	for {
+		candidate := "absent-" + rand.Text()
+		if !slices.ContainsFunc(existing, func(n notes.Note) bool { return n.ID == candidate }) {
+			return candidate
 		}
-		write(t, notes.Request{Number: rand.Text(), ID: note.ID, Text: "two"}, notes.Accepted)
-		if l := list(t); len(l.Notes) != len(before.Notes)+1 || !slices.Contains(l.Notes, notes.Note{ID: note.ID, Text: "two"}) {
-			t.Fatalf("%+v after %+v", l, before)
-		}
+	}
+}
+
+func behaviorList(b behaviorCtx) notes.List {
+	b.t.Helper()
+	list, err := b.service.List(b.t.Context())
+	if err != nil {
+		b.t.Fatal(err)
+	}
+	list.Notes = slices.Clone(list.Notes)
+	return list
+}
+
+func behaviorAddAndChange(b behaviorCtx) {
+	before := behaviorList(b)
+	first := behaviorAcceptedAdd(b, before, notes.Request{Number: rand.Text(), Text: "one"})
+	after1 := expectedList(before, before.At+1, first.Note)
+	assertListEqual(b, behaviorList(b), after1)
+	second := behaviorAcceptedAdd(b, after1, notes.Request{Number: rand.Text(), Text: "two"})
+	assertListEqual(b, behaviorList(b), expectedList(before, before.At+2, first.Note, second.Note))
+	edited := behaviorAcceptedEdit(b, notes.Request{Number: rand.Text(), ID: second.Note.ID, Text: "three"})
+	assertListEqual(b, behaviorList(b), expectedList(before, before.At+3, first.Note, edited.Note))
+}
+
+func behaviorIdempotentNumber(b behaviorCtx) {
+	before := behaviorList(b)
+	request := notes.Request{Number: rand.Text(), Text: "once"}
+	first := behaviorAcceptedAdd(b, before, request)
+	wantList := expectedList(before, before.At+1, first.Note)
+	assertListEqual(b, behaviorList(b), wantList)
+	if again := b.service.Write(b.t.Context(), request); again != first {
+		b.t.Fatalf("replay %+v: got %+v, want %+v", request, again, first)
+	}
+	assertListEqual(b, behaviorList(b), wantList)
+	request.Text = "other"
+	behaviorRefused(b, request, "")
+	assertListEqual(b, behaviorList(b), wantList)
+}
+
+func behaviorRefusals(b behaviorCtx) {
+	before := behaviorList(b)
+	behaviorRefused(b, notes.Request{Text: "no number"}, "a request needs a number and a text")
+	behaviorRefused(b, notes.Request{Number: rand.Text()}, "a request needs a number and a text")
+	behaviorRefused(b, notes.Request{Number: rand.Text(), ID: absentNoteID(before.Notes), Text: "no such note"}, "")
+	behaviorRefused(b, notes.Request{Number: rand.Text(), Text: strings.Repeat("x", 2<<20)}, "the text is longer than 65536 bytes")
+	behaviorRefused(b, notes.Request{Number: rand.Text(), Text: "\xff"}, "the request is not valid UTF-8")
+	behaviorRefused(b, notes.Request{Number: strings.Repeat("1", 2<<20), Text: "long number"}, "the number or the ID is longer than 128 bytes")
+	assertListEqual(b, behaviorList(b), before)
+	// What takes the most room on the way.
+	maxText := strings.Repeat("\x01", notes.MaxText)
+	added := behaviorAcceptedAdd(b, before, notes.Request{Number: rand.Text(), Text: maxText})
+	assertListEqual(b, behaviorList(b), expectedList(before, before.At+1, added.Note))
+}
+
+func behaviorChanges(b behaviorCtx) {
+	start := behaviorList(b)
+	first := behaviorAcceptedAdd(b, start, notes.Request{Number: rand.Text(), Text: "keep"}).Note
+	assertChangesEqual(b, start.At, []notes.Change{{At: start.At + 1, Note: first}})
+	second := behaviorAcceptedAdd(b, expectedList(start, start.At+1, first), notes.Request{Number: rand.Text(), Text: "news"}).Note
+	assertChangesEqual(b, start.At, []notes.Change{{At: start.At + 1, Note: first}, {At: start.At + 2, Note: second}})
+	assertEditedChangeAndEmptyWaits(b, start, []notes.Note{first, second})
+}
+
+func assertEditedChangeAndEmptyWaits(b behaviorCtx, start notes.List, seeded []notes.Note) {
+	b.t.Helper()
+	edited := behaviorAcceptedEdit(b, notes.Request{Number: rand.Text(), ID: seeded[1].ID, Text: "more"}).Note
+	assertChangesEqual(b, start.At, []notes.Change{
+		{At: start.At + 1, Note: seeded[0]},
+		{At: start.At + 2, Note: seeded[1]},
+		{At: start.At + 3, Note: edited},
 	})
-	t.Run("a number counts once", func(t *testing.T) {
-		request := notes.Request{Number: rand.Text(), Text: "once"}
-		first, at := write(t, request, notes.Accepted), list(t).At
-		if again := write(t, request, notes.Accepted); again != first {
-			t.Fatalf("%+v, then %+v", first, again)
-		}
-		request.Text = "other"
-		write(t, request, notes.Refused)
-		if now := list(t).At; now != at {
-			t.Fatalf("position %d, then %d", at, now)
-		}
-	})
-	t.Run("refusals", func(t *testing.T) {
-		at := list(t).At
-		write(t, notes.Request{Text: "no number"}, notes.Refused)
-		write(t, notes.Request{Number: rand.Text()}, notes.Refused)
-		write(t, notes.Request{Number: rand.Text(), ID: "NOTE-0", Text: "no such note"}, notes.Refused)
-		write(t, notes.Request{Number: rand.Text(), Text: strings.Repeat("x", 2<<20)}, notes.Refused)
-		write(t, notes.Request{Number: rand.Text(), Text: "\xff"}, notes.Refused)
-		write(t, notes.Request{Number: strings.Repeat("1", 2<<20), Text: "long number"}, notes.Refused)
-		if now := list(t).At; now != at {
-			t.Fatalf("position %d, then %d", at, now)
-		}
-		// What takes the most room on the way.
-		write(t, notes.Request{Number: rand.Text(), Text: strings.Repeat("\x01", notes.MaxText)}, notes.Accepted)
-	})
-	t.Run("changes", func(t *testing.T) {
-		start := list(t)
-		type reply struct {
-			changes []notes.Change
-			err     error
-		}
-		waiting := make(chan reply, 1)
-		go func() {
-			changes, err := service.Changes(ctx, start.At, long)
-			waiting <- reply{changes, err}
-		}()
-		time.Sleep(20 * time.Millisecond)
-		first := write(t, notes.Request{Number: rand.Text(), Text: "news"}, notes.Accepted).Note
-		if r := <-waiting; r.err != nil || !slices.Equal(r.changes, []notes.Change{{At: start.At + 1, Note: first}}) {
-			t.Fatalf("%+v", r)
-		}
-		write(t, notes.Request{Number: rand.Text(), ID: first.ID, Text: "more"}, notes.Accepted)
-		changes, err := service.Changes(ctx, start.At, long)
-		if err != nil || len(changes) != 2 {
-			t.Fatalf("%+v, %v", changes, err)
-		}
-		for _, change := range changes {
-			start = start.Apply(change)
-		}
-		if now := list(t); start.At != now.At || !slices.Equal(start.Notes, now.Notes) {
-			t.Fatalf("%+v by its changes, but %+v", start, now)
-		}
-		if changes, err = service.Changes(ctx, start.At, 10*time.Millisecond); err != nil || len(changes) != 0 {
-			t.Fatalf("%+v, %v", changes, err)
-		}
-	})
-	t.Run("a position it cannot continue from", func(t *testing.T) {
-		at := list(t).At
-		if _, err := service.Changes(ctx, at+1, 0); !errors.Is(err, notes.ErrTooOld) {
-			t.Fatalf("ahead: %v", err)
-		}
-		for i := range 101 {
-			write(t, notes.Request{Number: rand.Text(), Text: fmt.Sprint(i)}, notes.Accepted)
-		}
-		if _, err := service.Changes(ctx, at, 0); !errors.Is(err, notes.ErrTooOld) {
-			t.Fatalf("far behind: %v", err)
-		}
-	})
+	want := expectedList(start, start.At+3, seeded[0], edited)
+	assertListEqual(b, behaviorList(b), want)
+	assertEmptyChangeWaits(b, want.At)
+}
+
+func assertChangesEqual(b behaviorCtx, after notes.Position, want []notes.Change) {
+	b.t.Helper()
+	changes, err := b.service.Changes(b.t.Context(), after, long)
+	if err != nil || !slices.Equal(changes, want) {
+		b.t.Fatalf("Changes(%d): got (%+v, %v), want %+v", after, changes, err, want)
+	}
+}
+
+func assertEmptyChangeWaits(b behaviorCtx, at notes.Position) {
+	b.t.Helper()
+	if empty, err := b.service.Changes(b.t.Context(), at, 0); err != nil || len(empty) != 0 {
+		b.t.Fatalf("zero wait: %+v, %v", empty, err)
+	}
+	if empty, err := b.service.Changes(b.t.Context(), at, emptyWait); err != nil || len(empty) != 0 {
+		b.t.Fatalf("positive empty wait: %+v, %v", empty, err)
+	}
+}
+
+func behaviorTooOld(b behaviorCtx) {
+	before := behaviorList(b)
+	if ch, err := b.service.Changes(b.t.Context(), before.At+1, 0); !errors.Is(err, notes.ErrTooOld) || len(ch) != 0 {
+		b.t.Fatalf("ahead: got (%+v, %v), want empty + %v", ch, err, notes.ErrTooOld)
+	}
+	added := make([]notes.Note, 0, 101)
+	for i := range 101 {
+		seen := expectedList(before, before.At+notes.Position(len(added)), added...)
+		added = append(added, behaviorAcceptedAdd(b, seen, notes.Request{Number: rand.Text(), Text: fmt.Sprint(i)}).Note)
+	}
+	assertListEqual(b, behaviorList(b), expectedList(before, before.At+notes.Position(len(added)), added...))
+	if ch, err := b.service.Changes(b.t.Context(), before.At, 0); !errors.Is(err, notes.ErrTooOld) || len(ch) != 0 {
+		b.t.Fatalf("far behind: got (%+v, %v), want empty + %v", ch, err, notes.ErrTooOld)
+	}
 }
 
 // Line is a connection to a server that a test can cut.

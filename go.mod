@@ -15,6 +15,7 @@ require (
 	github.com/internetisalie/golua v0.5.0-internetisalie.8
 	github.com/yuin/goldmark v1.8.8
 	golang.org/x/image v0.47.0
+	golang.org/x/sys v0.51.0
 )
 
 require (
@@ -34,6 +35,5 @@ require (
 	github.com/thejerf/abtime v1.0.7 // indirect
 	github.com/zyedidia/generic v1.2.1 // indirect
 	golang.org/x/exp v0.0.0-20260508232706-74f9aab9d74a // indirect
-	golang.org/x/sys v0.51.0 // indirect
 	golang.org/x/text v0.45.0 // indirect
 )

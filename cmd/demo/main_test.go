@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -16,6 +19,7 @@ import (
 	"github.com/internetisalie/workbench/demo/notes/notestest"
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
+	"code.internetisalie.net/glimmer/inject/v2"
 	"github.com/bankai-tensei/gowaku/geom"
 	"github.com/bankai-tensei/gowaku/gowakutest"
 	"github.com/bankai-tensei/gowaku/input"
@@ -333,4 +337,294 @@ func TestPicture(t *testing.T) {
 	wait(tt, "NOTE-1 is in:", true)
 	tt.Unhover()
 	tt.SaveScreenshot(picturePath(t))
+}
+
+type failingWriter struct {
+	err   error
+	limit int
+}
+
+func (w failingWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	if w.limit >= 0 && len(p) > w.limit {
+		return w.limit, nil
+	}
+	return len(p), nil
+}
+
+const (
+	shortWriteBytes    = 4
+	wantPlanRetryHint  = "run demo -plan again"
+	stalePlanRetryHint = "run inspect again"
+
+	wantSharedURLPlan = `plan of command "window", objects in the order of construction: 18
+   needs *code.internetisalie.net/glimmer/inject/v2.Handle[github.com/internetisalie/workbench/demo/notes.Notes] "Work": from github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Work")
+   needs *code.internetisalie.net/glimmer/inject/v2.Handle[github.com/internetisalie/workbench/demo/notes.Notes] "Home": from github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Home")
+   needs *code.internetisalie.net/glimmer/inject/v2.Handle[github.com/internetisalie/workbench/demo/notes.Notes] "Shared": from github.com/internetisalie/workbench/demo/notes.Notes (module "notes-server" in "demo/Shared")
+1. func(context.Context, time.Duration) (context.Context, context.CancelFunc) (module "notes-timing" in "demo"), placed by the application, borrowed
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Work")
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Home")
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-server" in "demo/Shared")
+2. *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Work"), placed by the application
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Work")
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Work")
+   needed by *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Work")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo")
+3. *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Work"), placed by the application
+   needed by child "demo/Work"
+   needed by *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Work")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Work")
+4. *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Work"), placed by the application
+   needed by child "demo/Work"
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Work")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Work")
+5. *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Work"), placed by the application
+   needed by child "demo/Work"
+   hides *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Work")
+6. *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Work"), placed by the application
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Work")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.Health: from *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Work")
+7. github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Work"), placed by the application
+   note: the demo always keeps it in this process
+   needed by child "demo/Work"
+   needed by command "window"
+   needs *github.com/internetisalie/workbench/demo/notes/supply.journal: from *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Work")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.Meter: from *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Work")
+   needs func(context.Context, time.Duration) (context.Context, context.CancelFunc): from func(context.Context, time.Duration) (context.Context, context.CancelFunc) (module "notes-timing" in "demo")
+8. *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Home"), placed by the application
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Home")
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Home")
+   needed by *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Home")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo")
+9. *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Home"), placed by the application
+   needed by child "demo/Home"
+   needed by *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Home")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Home")
+10. *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Home"), placed by the application
+   needed by child "demo/Home"
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Home")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Home")
+11. *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Home"), placed by the application
+   needed by child "demo/Home"
+   hides *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Home")
+12. *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Home"), placed by the application
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Home")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.Health: from *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Home")
+13. github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Home"), placed by the application
+   note: the demo always keeps it in this process
+   needed by child "demo/Home"
+   needed by command "window"
+   needs *github.com/internetisalie/workbench/demo/notes/supply.journal: from *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Home")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.Meter: from *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Home")
+   needs func(context.Context, time.Duration) (context.Context, context.CancelFunc): from func(context.Context, time.Duration) (context.Context, context.CancelFunc) (module "notes-timing" in "demo")
+14. *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Shared"), placed by the application
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Shared")
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Shared")
+   needed by *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Shared")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo")
+15. *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Shared"), placed by the application
+   needed by child "demo/Shared"
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-server" in "demo/Shared")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Shared")
+16. *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Shared"), placed by the application
+   needed by child "demo/Shared"
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Shared")
+17. *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Shared"), placed by the application
+   needed by child "demo/Shared"
+   hides *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Shared")
+18. github.com/internetisalie/workbench/demo/notes.Notes (module "notes-server" in "demo/Shared"), placed by the application
+   note: -shared is an address
+   needed by child "demo/Shared"
+   needed by command "window"
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.Health: from *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Shared")
+   needs func(context.Context, time.Duration) (context.Context, context.CancelFunc): from func(context.Context, time.Duration) (context.Context, context.CancelFunc) (module "notes-timing" in "demo")
+`
+
+	wantSharedFilePlan = `plan of command "window", objects in the order of construction: 19
+   needs *code.internetisalie.net/glimmer/inject/v2.Handle[github.com/internetisalie/workbench/demo/notes.Notes] "Work": from github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Work")
+   needs *code.internetisalie.net/glimmer/inject/v2.Handle[github.com/internetisalie/workbench/demo/notes.Notes] "Home": from github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Home")
+   needs *code.internetisalie.net/glimmer/inject/v2.Handle[github.com/internetisalie/workbench/demo/notes.Notes] "Shared": from github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Shared")
+1. func(context.Context, time.Duration) (context.Context, context.CancelFunc) (module "notes-timing" in "demo"), placed by the application, borrowed
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Work")
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Home")
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Shared")
+2. *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Work"), placed by the application
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Work")
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Work")
+   needed by *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Work")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo")
+3. *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Work"), placed by the application
+   needed by child "demo/Work"
+   needed by *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Work")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Work")
+4. *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Work"), placed by the application
+   needed by child "demo/Work"
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Work")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Work")
+5. *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Work"), placed by the application
+   needed by child "demo/Work"
+   hides *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Work")
+6. *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Work"), placed by the application
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Work")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.Health: from *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Work")
+7. github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Work"), placed by the application
+   note: the demo always keeps it in this process
+   needed by child "demo/Work"
+   needed by command "window"
+   needs *github.com/internetisalie/workbench/demo/notes/supply.journal: from *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Work")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.Meter: from *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Work")
+   needs func(context.Context, time.Duration) (context.Context, context.CancelFunc): from func(context.Context, time.Duration) (context.Context, context.CancelFunc) (module "notes-timing" in "demo")
+8. *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Home"), placed by the application
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Home")
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Home")
+   needed by *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Home")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo")
+9. *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Home"), placed by the application
+   needed by child "demo/Home"
+   needed by *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Home")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Home")
+10. *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Home"), placed by the application
+   needed by child "demo/Home"
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Home")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Home")
+11. *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Home"), placed by the application
+   needed by child "demo/Home"
+   hides *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Home")
+12. *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Home"), placed by the application
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Home")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.Health: from *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Home")
+13. github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Home"), placed by the application
+   note: the demo always keeps it in this process
+   needed by child "demo/Home"
+   needed by command "window"
+   needs *github.com/internetisalie/workbench/demo/notes/supply.journal: from *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Home")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.Meter: from *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Home")
+   needs func(context.Context, time.Duration) (context.Context, context.CancelFunc): from func(context.Context, time.Duration) (context.Context, context.CancelFunc) (module "notes-timing" in "demo")
+14. *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Shared"), placed by the application
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Shared")
+   needed by *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Shared")
+   needed by *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Shared")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo")
+15. *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Shared"), placed by the application
+   needed by child "demo/Shared"
+   needed by *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Shared")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Shared")
+16. *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Shared"), placed by the application
+   needed by child "demo/Shared"
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Shared")
+   hides *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Shared")
+17. *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo/Shared"), placed by the application
+   needed by child "demo/Shared"
+   hides *log/slog.Logger (module "glimmer.inject.v2.observe" in "demo")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.scope: from *code.internetisalie.net/glimmer/inject/v2/observe.scope (module "glimmer.inject.v2.observe" in "demo/Shared")
+18. *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Shared"), placed by the application
+   needed by github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Shared")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.Health: from *code.internetisalie.net/glimmer/inject/v2/observe.Health (module "glimmer.inject.v2.observe" in "demo/Shared")
+19. github.com/internetisalie/workbench/demo/notes.Notes (module "notes-file" in "demo/Shared"), placed by the application
+   note: -shared is a file
+   needed by child "demo/Shared"
+   needed by command "window"
+   needs *github.com/internetisalie/workbench/demo/notes/supply.journal: from *github.com/internetisalie/workbench/demo/notes/supply.journal (module "notes-file" in "demo/Shared")
+   needs *code.internetisalie.net/glimmer/inject/v2/observe.Meter: from *code.internetisalie.net/glimmer/inject/v2/observe.Meter (module "glimmer.inject.v2.observe" in "demo/Shared")
+   needs func(context.Context, time.Duration) (context.Context, context.CancelFunc): from func(context.Context, time.Duration) (context.Context, context.CancelFunc) (module "notes-timing" in "demo")
+`
+)
+
+// loom:tc LDT-065-REQ#TC-28
+func TestPrintPlanPlacementsAndWriteErrors(t *testing.T) {
+	t.Run("shared URL", func(t *testing.T) {
+		dir := t.TempDir()
+		s := settings{work: filepath.Join(dir, "work.notes"), home: filepath.Join(dir, "home.notes"), shared: offlineURL, every: every}
+		assertExactPlan(t, runValidPlan(t, s), wantSharedURLPlan)
+		assertNoFilesCreated(t, []string{s.work, s.home})
+	})
+	t.Run("shared file", func(t *testing.T) {
+		dir := t.TempDir()
+		s := settings{work: filepath.Join(dir, "work.notes"), home: filepath.Join(dir, "home.notes"), shared: filepath.Join(dir, "shared.notes"), every: every}
+		assertExactPlan(t, runValidPlan(t, s), wantSharedFilePlan)
+		assertNoFilesCreated(t, []string{s.work, s.home, s.shared})
+	})
+	t.Run("failing and short writers", testPrintPlanWriteFailures)
+}
+
+func runValidPlan(t *testing.T, s settings) string {
+	t.Helper()
+	var out, errOut bytes.Buffer
+	if code := runPlan(&out, &errOut, s.table()); code != 0 {
+		t.Fatalf("runPlan exit = %d, stderr = %q", code, errOut.String())
+	}
+	if errOut.Len() != 0 {
+		t.Fatalf("unexpected stderr: %q", errOut.String())
+	}
+	return out.String()
+}
+
+func assertExactPlan(t *testing.T, got, want string) {
+	t.Helper()
+	if got != want {
+		t.Fatalf("plan output mismatch:\ngot:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func assertNoFilesCreated(t *testing.T, paths []string) {
+	t.Helper()
+	for _, path := range paths {
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("plan created or found %s: %v", path, err)
+		}
+	}
+}
+
+func testPrintPlanWriteFailures(t *testing.T) {
+	s := files(t)
+	s.shared = offlineURL
+	writeErr := errors.New("broken pipe")
+	var errOut bytes.Buffer
+	if code := runPlan(failingWriter{err: writeErr}, &errOut, s.table()); code != 1 {
+		t.Fatalf("runPlan with failing writer exited %d, want 1", code)
+	}
+	wantStderr := "write plan: broken pipe; check the output destination and " + wantPlanRetryHint + "\n"
+	if errOut.String() != wantStderr {
+		t.Fatalf("stderr = %q, want %q", errOut.String(), wantStderr)
+	}
+	shortErr := printPlan(failingWriter{limit: shortWriteBytes}, s.table())
+	if !errors.Is(shortErr, io.ErrShortWrite) || !strings.Contains(shortErr.Error(), wantPlanRetryHint) || strings.Contains(shortErr.Error(), stalePlanRetryHint) {
+		t.Fatalf("printPlan(short writer) = %v, want %v with %q", shortErr, io.ErrShortWrite, wantPlanRetryHint)
+	}
+	if err := printPlan(nil, s.table()); !errors.Is(err, errNilPlanOutput) {
+		t.Fatalf("printPlan(nil) = %v, want %v", err, errNilPlanOutput)
+	}
+	assertPlanAndWriteErrorsJoined(t, writeErr)
+}
+
+func assertPlanAndWriteErrorsJoined(t *testing.T, writeErr error) {
+	t.Helper()
+	badRows := []supply.Row{
+		{Instance: work, Module: inject.NewModule("empty-work")},
+		{Instance: home, Module: inject.NewModule("empty-home")},
+		{Instance: shared, Module: inject.NewModule("empty-shared")},
+	}
+	err := printPlan(failingWriter{err: writeErr}, badRows)
+	if !errors.Is(err, inject.ErrMissing) || !errors.Is(err, writeErr) {
+		t.Fatalf("printPlan(bad plan + failing writer) = %v, want both %v and %v", err, inject.ErrMissing, writeErr)
+	}
 }

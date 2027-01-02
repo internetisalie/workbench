@@ -7,6 +7,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"runtime"
@@ -124,9 +125,8 @@ func main() {
 	s.every = 2 * time.Second
 
 	if *plan {
-		if err := printPlan(s.table()); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
+		if code := runPlan(os.Stdout, os.Stderr, s.table()); code != 0 {
+			os.Exit(code)
 		}
 		return
 	}
@@ -136,27 +136,62 @@ func main() {
 	}
 }
 
-// printPlan plans the same rows as declared children, which can be planned without
-// starting anything. Children added with NewChild cannot.
-func printPlan(rows []supply.Row) error {
-	o := observe.New(nil)
-	parts := []inject.Placement{o.NewModule()}
-	for _, row := range rows {
-		parts = append(parts, inject.Child(row.Instance, o.NewModule(), row.Module))
+var errNilPlanOutput = errors.New("plan output writer is nil")
+
+func runPlan(out, errOut io.Writer, rows []supply.Row) int {
+	if err := printPlan(out, rows); err != nil {
+		if errOut != nil {
+			_, _ = fmt.Fprintln(errOut, err)
+		}
+		return 1
 	}
-	app, err := inject.NewContainer("demo", parts...)
+	return 0
+}
+
+const planBasePlacements = 2
+
+// printPlan plans the same rows as declared children without starting anything.
+func printPlan(out io.Writer, rows []supply.Row) error {
+	if out == nil {
+		return fmt.Errorf("print plan: %w", errNilPlanOutput)
+	}
+	o := observe.New(nil)
+	app, err := newPlanContainer(o, rows)
 	if err != nil {
 		return errors.Join(err, o.Close(context.Background()))
 	}
-	p := app.Plan(inject.Command{Name: "window", Run: func(context.Context, struct {
+	p := planWindow(app)
+	return errors.Join(p.Err(), writePlanOutput(out, p.String()), o.Close(context.Background()))
+}
+
+func newPlanContainer(o *observe.Observer, rows []supply.Row) (*inject.Container, error) {
+	parts := make([]inject.Placement, 0, len(rows)+planBasePlacements)
+	parts = append(parts, o.NewModule(), supply.TimingModule(context.WithTimeout))
+	for _, row := range rows {
+		parts = append(parts, inject.Child(row.Instance, o.NewModule(), row.Module))
+	}
+	return inject.NewContainer("demo", parts...)
+}
+
+func planWindow(app *inject.Container) *inject.Plan {
+	return app.Plan(inject.Command{Name: "window", Run: func(context.Context, struct {
 		Work   *inject.Handle[notes.Notes] `inject:"Work"`
 		Home   *inject.Handle[notes.Notes] `inject:"Home"`
 		Shared *inject.Handle[notes.Notes] `inject:"Shared"`
 	}) error {
 		return nil
 	}})
-	fmt.Print(p)
-	return errors.Join(p.Err(), o.Close(context.Background()))
+}
+
+func writePlanOutput(out io.Writer, text string) error {
+	n, err := io.WriteString(out, text)
+	if err != nil {
+		return fmt.Errorf("write plan: %w; check the output destination and run demo -plan again", err)
+	}
+	if n != len(text) {
+		return fmt.Errorf("write plan (%d/%d bytes): %w; check the output destination and run demo -plan again", n, len(text), io.ErrShortWrite)
+	}
+	return nil
 }
 
 // run shows the window until it is closed.
