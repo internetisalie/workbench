@@ -177,12 +177,12 @@ func (l *Load) fail(err error) {
 
 // abandon ends the loading after the frame that is being drawn. Until then the extension
 // is not called again.
-func abandon(l *Load, cause error) {
+func (l *Load) abandon(cause error) {
 	l.failing = true
 	l.workbench.post(func() { l.fail(cause) })
 }
 
-func stopped(l *Load) bool { return l.ended || l.failing }
+func (l *Load) stopped() bool { return l.ended || l.failing }
 
 // end stops the loading and releases what it owns, the latest first.
 func (l *Load) end() {

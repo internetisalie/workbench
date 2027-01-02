@@ -86,7 +86,7 @@ func load(l *workbench.Load, options Options) (*script, error) {
 	var cleanup func()
 	workbench.OnEnd(l, func() error { return release(s.lua, cleanup) })
 	cleanup = lib.LoadLibs(s.lua, base.LibLoader, packagelib.LibLoader, tablelib.LibLoader, stringlib.LibLoader, mathlib.LibLoader, utf8lib.LibLoader)
-	deny(s)
+	s.deny()
 	s.provide(options.Modules)
 	err := s.limited(func(t *lua.Thread) error {
 		chunk, err := s.lua.LoadFromSourceOrCode(options.Name, []byte(options.Source), "t", lua.TableValue(s.lua.GlobalEnv()), true)
@@ -112,7 +112,7 @@ func release(r *lua.Runtime, cleanup func()) (err error) {
 }
 
 // deny takes away what would give a script files, code from elsewhere or a say over memory.
-func deny(s *script) {
+func (s *script) deny() {
 	globals := s.lua.GlobalEnv()
 	for _, name := range []string{"dofile", "loadfile", "collectgarbage"} {
 		s.lua.SetEnv(globals, name, lua.NilValue)
@@ -183,7 +183,7 @@ func (s *script) provide(modules map[string]Module) {
 		for name, answer := range module {
 			s.function(table, name, 1, func(c *lua.GoCont) (lua.Value, error) {
 				question, _ := c.Arg(0).TryString()
-				return lua.TableValue(copied(s, answer(question))), nil
+				return lua.TableValue(s.copied(answer(question))), nil
 			})
 		}
 		s.lua.SetEnv(s.lua.GlobalEnv(), name, lua.TableValue(table))
@@ -208,7 +208,7 @@ func (s *script) provide(modules map[string]Module) {
 }
 
 // copied returns rows as a table of the script, which pays for what is copied.
-func copied(s *script, rows []Row) *lua.Table {
+func (s *script) copied(rows []Row) *lua.Table {
 	table := lua.NewTable()
 	for i, row := range rows {
 		s.lua.RequireCPU(1)

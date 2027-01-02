@@ -71,7 +71,7 @@ type typed struct {
 func New(options Options) workbench.Extension {
 	return workbench.Extension{Name: options.Instance, Start: func(l *workbench.Load) error {
 		x := &extension{Options: options, load: l, typed: typed{saves: autosave{edits: map[string]*edit{}}}}
-		workbench.BeforeClose(l, func() bool { return beforeClose(x) })
+		workbench.BeforeClose(l, x.beforeClose)
 		x.newestFirst = workbench.Declare(l, "Newest note first", false)
 		x.panel = l.Panel(workbench.PanelOptions{
 			ID: Panel, Title: x.Instance, Icon: x.Icon, Side: x.Side,
@@ -234,7 +234,7 @@ func (s *viewState) editor(ctx gowaku.BuildContext) gowaku.Widget {
 	children := []gowaku.Widget{
 		// A long text scrolls by itself, so that the field and its status stay in reach.
 		basic.ConstrainedBox{MaxHeight: max(120, basic.WindowSizeOf(ctx).H/4), Child: basic.Scroll{Fit: true, Child: x.load.Prose(x.Instance, note.Text)}},
-		textField(s, note),
+		s.textField(note),
 	}
 	if status := x.saves.status(note.ID); status != "" {
 		children = append(children, basic.Text{Content: status, Style: basic.ThemeOf(ctx).Text.Caption})
@@ -243,14 +243,14 @@ func (s *viewState) editor(ctx gowaku.BuildContext) gowaku.Widget {
 }
 
 // textField edits the text of note, which is saved as it changes.
-func textField(s *viewState, note notes.Note) gowaku.Widget {
+func (s *viewState) textField(note notes.Note) gowaku.Widget {
 	x, text := s.Widget().x, note.Text
 	if e := x.saves.edits[note.ID]; e != nil {
 		text = e.text
 	}
 	return field.Input{Label: "Text of " + note.ID, Value: text, OnChange: func(v string) {
 		x.saves.change(note.ID, v)
-		send(x)
+		x.send()
 		s.SetState(func() {})
 	}}
 }

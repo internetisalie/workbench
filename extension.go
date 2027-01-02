@@ -141,7 +141,7 @@ func (l *Load) Update(fn func()) { l.workbench.post(func() { l.call(fn) }) }
 
 // call runs a callback of the extension, unless it is gone or about to go.
 func (l *Load) call(fn func()) {
-	if stopped(l) {
+	if l.stopped() {
 		return
 	}
 	if err := contain(func() error { fn(); return nil }); err != nil {
@@ -197,4 +197,4 @@ func (p *Panel) shown() bool { return p.load.workbench.open[p.options.Side] == p
 // panelID names the request rows of a panel, which outlive its loading.
 type panelID struct{ extension, panel string }
 
-func (p *Panel) key() panelID { return panelID{p.load.name, p.options.ID} }
+func (p *Panel) key() panelID { return panelID{extension: p.load.name, panel: p.options.ID} }

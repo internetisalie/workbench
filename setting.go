@@ -34,7 +34,7 @@ func Declare[T bool | string | float64](l *Load, title string, value T) *Setting
 			l.invalid = fmt.Errorf("two settings are called %q", title)
 		}
 	}
-	s := &Setting[T]{workbench: l.workbench, key: settingID{l.name, title}}
+	s := &Setting[T]{workbench: l.workbench, key: settingID{extension: l.name, title: title}}
 	if _, ok := s.workbench.values[s.key].(T); !ok {
 		s.workbench.values[s.key] = value
 	}

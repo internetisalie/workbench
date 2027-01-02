@@ -99,7 +99,7 @@ func check(id, text string) error {
 }
 
 // send saves the next text that waits.
-func send(x *extension) {
+func (x *extension) send() {
 	id, ok := x.saves.next()
 	if !ok {
 		return
@@ -115,17 +115,17 @@ func send(x *extension) {
 		if e := x.saves.edits[id]; e != nil && e.save == save {
 			e.result = result
 		}
-		send(x)
+		x.send()
 	}
 	// It does not go out only once the loading has stopped, and then nothing is left to keep.
 	x.panel.SubmitAlways(r)
 }
 
 // beforeClose sends what waits, and reports whether a save has no answer yet.
-func beforeClose(x *extension) bool {
+func (x *extension) beforeClose() bool {
 	if !x.saves.closing {
 		x.saves.closing = true
-		send(x)
+		x.send()
 	}
 	return x.saves.unanswered()
 }

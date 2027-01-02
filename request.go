@@ -118,7 +118,7 @@ func (p *Panel) Button(label string, style control.ButtonStyle, r Request) gowak
 	case p.waiting(r.target()):
 		b.OnPress, b.State, opacity = func() {}, semantics.Disabled, 0.5
 	}
-	key := buttonKey{p, r.Record, r.target(), label, drawn}
+	key := buttonKey{panel: p, record: r.Record, target: r.target(), label: label, revision: drawn}
 	return gowaku.Keyed(key, basic.Opacity{Opacity: opacity, Child: b})
 }
 
@@ -130,7 +130,7 @@ func (p *Panel) Submit(r Request) {
 	q := &request{Request: r, panel: p, opening: p.opening}
 	w.requests[p.key()] = append(w.requests[p.key()], q)
 	if err != nil {
-		q.Result = Result{Refused, err.Error()}
+		q.Result = Result{Outcome: Refused, Reason: err.Error()}
 		q.tell(q.Result)
 		w.changed()
 		return
@@ -143,7 +143,7 @@ func (p *Panel) Submit(r Request) {
 // record, and while the window closes. It reports whether r went out: if the loading has
 // stopped, Do is nil or the target waits, nothing happens and no row stands in the panel.
 func (p *Panel) SubmitAlways(r Request) bool {
-	if stopped(p.load) || r.Do == nil || p.waiting(r.target()) {
+	if p.load.stopped() || r.Do == nil || p.waiting(r.target()) {
 		return false
 	}
 	w := p.load.workbench
@@ -163,7 +163,7 @@ func (p *Panel) waiting(target string) bool {
 
 func (p *Panel) check(r Request) error {
 	switch {
-	case stopped(p.load):
+	case p.load.stopped():
 		return errors.New("the extension has stopped")
 	case p.load.workbench.closing:
 		return errors.New("the window is closing")
@@ -199,7 +199,7 @@ func attempt(ctx context.Context, q *request, repeated bool) Result {
 	})
 	switch {
 	case err != nil:
-		return Result{Unknown, err.Error()}
+		return Result{Outcome: Unknown, Reason: err.Error()}
 	case result.Outcome != Accepted && result.Outcome != Refused:
 		result.Outcome = Unknown
 	case repeated && result.Outcome == Refused:
@@ -241,7 +241,7 @@ func (q *request) tell(result Result) {
 // closes, and while another request for the same target waits.
 func (q *request) canRepeat() bool {
 	p := q.panel
-	return q.Outcome == Unknown && !stopped(p.load) && !p.load.workbench.closing && !p.waiting(q.target())
+	return q.Outcome == Unknown && !p.load.stopped() && !p.load.workbench.closing && !p.waiting(q.target())
 }
 
 // remove takes the row of q away, and reports whether it was there.

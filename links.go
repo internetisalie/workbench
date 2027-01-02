@@ -131,7 +131,7 @@ func (w *Workbench) places(l *Load, link Link, match, owner string) []place {
 	var targets []Target
 	err := contain(func() error { targets = link.Targets(match, owner); return nil })
 	if err != nil {
-		abandon(l, err) // not while drawing
+		l.abandon(err) // not while drawing
 		return nil
 	}
 	var places []place

@@ -176,7 +176,7 @@ func (s *panelFrameState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 		}},
 		basic.Expanded{Child: basic.Scroll{Controller: &p.scroll, Child: core.ErrorBoundary{
 			Child:   panelBody{panel: p, record: p.record},
-			OnPanic: func(cause core.Panic) { drawFailed(p.load, cause) },
+			OnPanic: p.load.drawFailed,
 		}}},
 	}
 	if requests := w.requests[p.key()]; len(requests) > 0 {
@@ -201,9 +201,9 @@ func (s *panelFrameState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 }
 
 // drawFailed takes the loading down, like any other failure of its code.
-func drawFailed(l *Load, cause core.Panic) {
+func (l *Load) drawFailed(cause core.Panic) {
 	slog.Error("An extension panicked", "panic", cause.Value, "stack", string(cause.Stack))
-	abandon(l, errors.New(cause.String()))
+	l.abandon(errors.New(cause.String()))
 }
 
 // panelBody calls the extension below the error boundary.
