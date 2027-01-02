@@ -12,6 +12,7 @@ import (
 	"github.com/internetisalie/workbench/demo/notes"
 	"github.com/internetisalie/workbench/demo/notes/notesui"
 
+	"github.com/bankai-tensei/gowaku/core"
 	"github.com/bankai-tensei/gowaku/gowakutest"
 	"github.com/bankai-tensei/gowaku/icons"
 	"github.com/bankai-tensei/gowaku/input"
@@ -26,10 +27,14 @@ type memory struct {
 	mu       sync.Mutex
 	list     notes.List
 	changes  []notes.Change
-	requests []notes.Request
-	err      error         // instead of List and Changes
-	hold     chan struct{} // if set, Write answers once it is closed
-	unsure   bool          // Write stores the note, but does not say so
+	requests []notes.Request // what was stored
+	asked    []notes.Request // every call of Write, in order
+	busy     int             // calls of Write that have not returned
+	most     int             // the most there ever were at once
+	err      error           // instead of List and Changes
+	hold     chan struct{}   // if set, each Write waits for a value, or for its closing
+	unsure   bool            // Write stores the note, but does not say so
+	refuse   string          // Write stores nothing, and gives this reason
 }
 
 func (m *memory) List(context.Context) (notes.List, error) {
@@ -53,22 +58,70 @@ func (m *memory) Changes(ctx context.Context, after notes.Position, wait time.Du
 }
 
 func (m *memory) Write(_ context.Context, r notes.Request) notes.Result {
+	m.begin(r)
+	defer m.end()
 	if m.hold != nil {
 		<-m.hold
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.requests = append(m.requests, r)
+	if m.refuse != "" {
+		return notes.Result{Outcome: notes.Refused, Reason: m.refuse}
+	}
 	note := notes.Note{ID: r.ID, Text: r.Text}
 	if note.ID == "" {
 		note.ID = "NOTE-" + string(rune('1'+len(m.list.Notes)))
 	}
-	change := notes.Change{At: m.list.At + 1, Note: note}
-	m.changes, m.list = append(m.changes, change), m.list.Apply(change)
+	if r.Number == "" || !slices.ContainsFunc(m.requests, func(o notes.Request) bool { return o.Number == r.Number }) {
+		m.requests = append(m.requests, r)
+		m.store(note)
+	}
 	if m.unsure {
 		return notes.Result{Outcome: notes.Unknown, Reason: "no answer"}
 	}
 	return notes.Result{Outcome: notes.Accepted, Note: note}
+}
+
+func (m *memory) begin(r notes.Request) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.asked = append(m.asked, r)
+	m.busy++
+	m.most = max(m.most, m.busy)
+}
+
+func (m *memory) end() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.busy--
+}
+
+// store adds a change; m.mu is held.
+func (m *memory) store(note notes.Note) {
+	change := notes.Change{At: m.list.At + 1, Note: note}
+	m.changes, m.list = append(m.changes, change), m.list.Apply(change)
+}
+
+// publish changes a note as somebody else does, past hold and refuse.
+func (m *memory) publish(id, text string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.store(notes.Note{ID: id, Text: text})
+}
+
+func (m *memory) calls() []notes.Request {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.asked)
+}
+
+// texts are the ID and text of each request.
+func texts(requests []notes.Request) []string {
+	var all []string
+	for _, r := range requests {
+		all = append(all, r.ID+" "+r.Text)
+	}
+	return all
 }
 
 func (m *memory) fail(err error) {
@@ -88,7 +141,7 @@ func with(texts ...string) *memory {
 	for _, text := range texts {
 		m.Write(context.Background(), notes.Request{Text: text})
 	}
-	m.requests = nil
+	m.requests, m.asked, m.most = nil, nil, 0
 	return m
 }
 
@@ -164,50 +217,324 @@ func TestListCountAndAdd(t *testing.T) {
 	}
 }
 
-// Proof 3, with notes.
+// typeIn types text at the end of the field of the note that is shown.
+func typeIn(tt *gowakutest.Tester, field, text string) {
+	tt.Tap(field)
+	tt.Key(input.KeyEnd, input.ModControl)
+	tt.Type(text)
+}
+
+// replace types text in place of all that the field has.
+func replace(tt *gowakutest.Tester, field, text string) {
+	tt.Tap(field)
+	tt.Key(input.KeyA, input.ModControl)
+	if text == "" {
+		tt.Key(input.KeyBackspace, 0)
+		return
+	}
+	tt.Type(text)
+}
+
+func called(tt *gowakutest.Tester, m *memory, n int) {
+	tt.WaitUntil(func() bool { return len(m.calls()) == n }, 0)
+}
+
+func shows(tt *gowakutest.Tester, label string) bool {
+	_, ok := tt.Find(label)
+	return ok
+}
+
+// Each text is saved as the note's own, whichever note is shown when the save goes out.
 func TestNoteReplacedDuringPress(t *testing.T) {
 	m := with("one", "two")
 	w, tt := show(t, m)
 	open(t, w, tt, "NOTE-1")
 	wait(tt, "NOTE-1 one")
-	tt.Tap("Text of NOTE-1")
-	tt.Type("!")
-	tt.Press("Save")
+	typeIn(tt, "Text of NOTE-1", "!")
 	open(t, w, tt, "NOTE-2")
-	tt.Release()
-	for range 20 {
-		time.Sleep(time.Millisecond)
-		tt.Pump()
-	}
-	if r := m.written(); len(r) != 0 {
-		t.Fatalf("%+v", r)
-	}
-	tt.Tap("Save")
-	wait(tt, "NOTE-2 two")
-	tt.WaitUntil(func() bool { _, ok := tt.Find("waiting for an answer"); return !ok }, 0)
-	if r := m.written(); len(r) != 1 || r[0].ID != "NOTE-2" || r[0].Text != "two" {
-		t.Fatalf("%+v", r)
+	typeIn(tt, "Text of NOTE-2", "!")
+	tt.WaitUntil(func() bool { return len(m.written()) == 2 }, 0)
+	if got, want := texts(m.written()), []string{"NOTE-1 one!", "NOTE-2 two!"}; !slices.Equal(got, want) {
+		t.Fatalf("written %q, want %q", got, want)
 	}
 }
 
-// Proof 4, with notes.
-func TestPanelClosedBeforeTheAnswer(t *testing.T) {
-	m := with()
+// loom:tc LDT-065-REQ#TC-14
+func TestAutosaveSendsOneTextAtATime(t *testing.T) {
+	m := with("one", "two")
 	w, tt := show(t, m)
 	m.hold = make(chan struct{})
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "NOTE-1 one")
+	typeIn(tt, "Text of NOTE-1", "A")
+	called(tt, m, 1)
+	typeIn(tt, "Text of NOTE-1", "B")
+	tt.Type("C")
+	open(t, w, tt, "NOTE-2")
+	typeIn(tt, "Text of NOTE-2", "X")
+	open(t, w, tt, "NOTE-1")
+	typeIn(tt, "Text of NOTE-1", "D")
+	tt.Tap("Close Work")
+	for n := 2; n <= 3; n++ {
+		m.hold <- struct{}{}
+		called(tt, m, n)
+	}
+	m.hold <- struct{}{}
+	tt.WaitUntil(func() bool { return len(m.written()) == 3 }, 0)
+	written := m.written()
+	if got, want := texts(written), []string{"NOTE-1 oneA", "NOTE-1 oneABCD", "NOTE-2 twoX"}; !slices.Equal(got, want) {
+		t.Fatalf("written %q, want %q", got, want)
+	}
+	if n := written; n[0].Number == n[1].Number || n[1].Number == n[2].Number || n[0].Number == n[2].Number || m.most != 1 {
+		t.Fatalf("%d at once, numbers %+v", m.most, written)
+	}
+}
+
+// loom:tc LDT-065-REQ#TC-14
+func TestAutosaveKeepsATextThatNoStoreTakes(t *testing.T) {
+	m := with("one")
+	w, tt := show(t, m)
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "NOTE-1 one")
+	replace(tt, "Text of NOTE-1", "")
+	wait(tt, "Save failed: a request needs a number and a text")
+	if calls := m.calls(); len(calls) != 0 {
+		t.Fatalf("sent %+v", calls)
+	}
+	tt.Type("new")
+	wait(tt, "Saved")
+	if got, want := texts(m.written()), []string{"NOTE-1 new"}; !slices.Equal(got, want) {
+		t.Fatalf("written %q, want %q", got, want)
+	}
+}
+
+// loom:tc LDT-065-REQ#TC-16
+func TestFieldShowsTheTextUntilTheListHasIt(t *testing.T) {
+	edited := func(t *testing.T, prepare func(*memory)) (*memory, *gowakutest.Tester) {
+		m := with("one", "two")
+		w, tt := show(t, m)
+		open(t, w, tt, "NOTE-1")
+		wait(tt, "NOTE-1 one")
+		prepare(m)
+		replace(tt, "Text of NOTE-1", "mine")
+		return m, tt
+	}
+	field := func(t *testing.T, tt *gowakutest.Tester, want string) {
+		t.Helper()
+		if v := value(t, tt, "Text of NOTE-1"); v != want {
+			t.Fatalf("the field shows %q, want %q", v, want)
+		}
+	}
+	t.Run("accepted", func(t *testing.T) {
+		m, tt := edited(t, func(m *memory) { m.hold = make(chan struct{}) })
+		wait(tt, "Saving…")
+		m.publish("NOTE-2", "other")
+		wait(tt, "NOTE-2 other")
+		field(t, tt, "mine")
+		close(m.hold)
+		wait(tt, "Saved")
+		wait(tt, "NOTE-1 mine")
+		field(t, tt, "mine")
+		m.publish("NOTE-1", "theirs")
+		wait(tt, "NOTE-1 theirs")
+		field(t, tt, "theirs")
+		gone(t, tt, "Saved")
+	})
+	t.Run("refused", func(t *testing.T) {
+		m, tt := edited(t, func(m *memory) { m.refuse = "no room" })
+		wait(tt, "Save failed: no room")
+		m.publish("NOTE-2", "other")
+		wait(tt, "NOTE-2 other")
+		field(t, tt, "mine")
+		if calls := m.calls(); len(calls) != 1 {
+			t.Fatalf("sent %+v", calls)
+		}
+		typeIn(tt, "Text of NOTE-1", "!")
+		called(tt, m, 2)
+	})
+	t.Run("unknown", func(t *testing.T) {
+		m, tt := edited(t, func(m *memory) { m.unsure = true })
+		wait(tt, "Save uncertain")
+		field(t, tt, "mine")
+		tt.Tap("Dismiss")
+		wait(tt, "Unsaved")
+		field(t, tt, "mine")
+		if calls := m.calls(); len(calls) != 1 {
+			t.Fatalf("sent %+v", calls)
+		}
+	})
+}
+
+// loom:tc LDT-065-REQ#TC-19
+func TestLostSaveIsAskedAgainOnlyOnRequest(t *testing.T) {
+	m := with("one")
+	m.unsure = true
+	w, tt := show(t, m)
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "NOTE-1 one")
+	replace(tt, "Text of NOTE-1", "tea")
+	wait(tt, "Save uncertain")
+	m.unsure = false
+	replace(tt, "Text of NOTE-1", "milk")
+	m.publish("NOTE-1", "tea")
+	wait(tt, "NOTE-1 tea")
+	if calls := m.calls(); len(calls) != 1 {
+		t.Fatalf("sent %+v by itself", calls)
+	}
+	m.refuse = "no room"
+	tt.Tap("Ask again")
+	called(tt, m, 2)
+	wait(tt, "Ask again")
+	wait(tt, "Save uncertain")
+	m.refuse, m.hold = "", make(chan struct{})
+	again, _ := tt.Find("Ask again")
+	for _, kind := range []core.PointerKind{core.PointerDown, core.PointerUp, core.PointerDown, core.PointerUp} { // with no frame between
+		tt.Tree().DispatchPointer(core.PointerEvent{Kind: kind, Pos: again.Rect.Center(), Button: input.ButtonPrimary})
+	}
+	called(tt, m, 3)
+	m.hold <- struct{}{}
+	called(tt, m, 4)
+	m.hold <- struct{}{}
+	wait(tt, "Saved")
+	calls := m.calls()
+	if got, want := texts(calls), []string{"NOTE-1 tea", "NOTE-1 tea", "NOTE-1 tea", "NOTE-1 milk"}; !slices.Equal(got, want) {
+		t.Fatalf("asked %q, want %q", got, want)
+	}
+	if calls[1].Number != calls[0].Number || calls[2].Number != calls[0].Number || calls[3].Number == calls[0].Number {
+		t.Fatalf("numbers %+v", calls)
+	}
+}
+
+// drafted returns a panel with a draft of a new note, and the keyboard on Add note.
+func drafted(t *testing.T, m *memory, draft string) (*workbench.Workbench, *gowakutest.Tester) {
+	t.Helper()
+	w, tt := show(t, m)
 	open(t, w, tt, "")
 	tt.Tap("New note")
-	tt.Type("late")
-	tt.Tap("Add note")
-	wait(tt, "waiting for an answer")
-	tt.Tap("Close Work")
+	tt.Type(draft)
+	tt.Key(input.KeyTab, 0)
+	if n, _ := tt.Find("Add note"); n.State&semantics.Focused == 0 {
+		t.Fatalf("Add note does not have the keyboard\n%s", tt.Dump())
+	}
+	return w, tt
+}
+
+// Neither a press by pointer nor one by key adds a draft that changed since it was drawn.
+// loom:tc LDT-065-REQ#TC-13
+func TestAddOfAChangedDraftDoesNothing(t *testing.T) {
+	// inField changes the draft from the button and comes back, with no frame drawn.
+	inField := func(tt *gowakutest.Tester, change func()) {
+		tt.Tree().DispatchKey(core.KeyEvent{Key: input.KeyTab, Modifiers: input.ModShift})
+		change()
+		tt.Tree().DispatchKey(core.KeyEvent{Key: input.KeyTab})
+	}
+	changes := map[string]struct {
+		change func(*gowakutest.Tester)
+		want   string
+	}{
+		"changed": {func(tt *gowakutest.Tester) { tt.Tree().DispatchText("b") }, "ab"},
+		"changed back": {func(tt *gowakutest.Tester) {
+			tt.Tree().DispatchText("b")
+			tt.Tree().DispatchKey(core.KeyEvent{Key: input.KeyBackspace})
+		}, "a"},
+	}
+	for name, c := range changes {
+		t.Run("pointer, "+name, func(t *testing.T) {
+			m := with()
+			_, tt := drafted(t, m, "a")
+			button, _ := tt.Find("Add note")
+			at := button.Rect.Center()
+			tt.Tree().DispatchPointer(core.PointerEvent{Kind: core.PointerDown, Pos: at, Button: input.ButtonPrimary})
+			inField(tt, func() { c.change(tt) })
+			tt.Tree().DispatchPointer(core.PointerEvent{Kind: core.PointerUp, Pos: at, Button: input.ButtonPrimary})
+			tt.Pump()
+			tt.Settle()
+			nothing(t, tt, m, c.want)
+		})
+		t.Run("key, "+name, func(t *testing.T) {
+			m := with()
+			_, tt := drafted(t, m, "a")
+			inField(tt, func() { c.change(tt) })
+			tt.Tree().DispatchKey(core.KeyEvent{Key: input.KeySpace})
+			tt.Pump()
+			tt.Settle()
+			nothing(t, tt, m, c.want)
+		})
+	}
+}
+
+// nothing fails if the draft is not as the change left it, or Add note wrote or left a row.
+func nothing(t *testing.T, tt *gowakutest.Tester, m *memory, draft string) {
+	t.Helper()
+	if v := value(t, tt, "New note"); v != draft {
+		t.Fatalf("the draft is %q, want %q", v, draft)
+	}
+	gone(t, tt, "Requests")
+	if calls := m.calls(); len(calls) != 0 {
+		t.Fatalf("sent %+v", calls)
+	}
+}
+
+// loom:tc LDT-065-REQ#TC-13
+func TestAddPressedTwiceWritesOnce(t *testing.T) {
+	m := with()
+	m.hold = make(chan struct{})
+	_, tt := drafted(t, m, "a")
+	button, _ := tt.Find("Add note")
+	for _, kind := range []core.PointerKind{core.PointerDown, core.PointerUp, core.PointerDown, core.PointerUp} { // with no frame between
+		tt.Tree().DispatchPointer(core.PointerEvent{Kind: kind, Pos: button.Rect.Center(), Button: input.ButtonPrimary})
+	}
+	tt.Settle()
 	close(m.hold)
-	tt.WaitUntil(func() bool { return count(tt) == "1" }, 0)
-	gone(t, tt, "Close Work")
-	tt.Tap("Work")
-	wait(tt, "accepted")
-	wait(tt, "Add “late”")
-	wait(tt, "NOTE-1 late")
+	wait(tt, "NOTE-1 a")
+	tt.Tap("Add note")
+	if got, want := texts(m.calls()), []string{" a"}; !slices.Equal(got, want) {
+		t.Fatalf("asked %q, want %q", got, want)
+	}
+}
+
+// The answer to Add note that no opening showed stays, and the draft is cleared all the same.
+// loom:tc LDT-065-REQ#TC-15
+func TestPanelClosedBeforeTheAnswer(t *testing.T) {
+	for _, reopened := range []bool{false, true} {
+		name := "answered while closed"
+		if reopened {
+			name = "answered after reopening"
+		}
+		t.Run(name, func(t *testing.T) {
+			m := with()
+			w, tt := show(t, m)
+			m.hold = make(chan struct{})
+			open(t, w, tt, "")
+			tt.Tap("New note")
+			tt.Type("late")
+			tt.Tap("Add note")
+			wait(tt, "waiting for an answer")
+			tt.Tap("Close Work")
+			if reopened {
+				tt.Tap("Work")
+				if v := value(t, tt, "New note"); v != "late" {
+					t.Fatalf("the draft is %q", v)
+				}
+			}
+			close(m.hold)
+			tt.WaitUntil(func() bool { return count(tt) == "1" }, 0)
+			if !reopened {
+				gone(t, tt, "Close Work")
+				tt.Tap("Work")
+			}
+			wait(tt, "accepted")
+			wait(tt, "Add “late”")
+			wait(tt, "NOTE-1 late")
+			if v := value(t, tt, "New note"); v != "" {
+				t.Fatalf("the draft is %q", v)
+			}
+			tt.Tap("Close Work")
+			tt.Tap("Work")
+			tt.Tap("Dismiss")
+			gone(t, tt, "accepted")
+		})
+	}
 }
 
 func TestOldListIsMarkedAndNeverEmpty(t *testing.T) {
@@ -252,30 +579,25 @@ func TestFieldFollowsAfterSave(t *testing.T) {
 	w, tt := show(t, m)
 	open(t, w, tt, "NOTE-1")
 	wait(tt, "NOTE-1 one")
-	tt.Tap("Text of NOTE-1")
-	tt.Type("!")
-	mine := value(t, tt, "Text of NOTE-1")
-	m.hold = make(chan struct{})
-	tt.Tap("Save")
-	close(m.hold)
-	wait(tt, "NOTE-1 "+mine)
-	tt.WaitUntil(func() bool { _, ok := tt.Find("waiting for an answer"); return !ok }, 0)
-	if v := value(t, tt, "Text of NOTE-1"); v != mine {
+	typeIn(tt, "Text of NOTE-1", "!")
+	wait(tt, "NOTE-1 one!")
+	wait(tt, "Saved")
+	if v := value(t, tt, "Text of NOTE-1"); v != "one!" {
 		t.Fatalf("the field shows %q", v)
 	}
-	m.Write(t.Context(), notes.Request{ID: "NOTE-1", Text: "theirs"})
+	m.publish("NOTE-1", "theirs")
 	wait(tt, "NOTE-1 theirs")
 	if v := value(t, tt, "Text of NOTE-1"); v != "theirs" {
 		t.Fatalf("the field still shows %q", v)
 	}
-	tt.Tap("Text of NOTE-1")
-	tt.Type("?")
-	typed := value(t, tt, "Text of NOTE-1")
-	m.Write(t.Context(), notes.Request{ID: "NOTE-1", Text: "again"})
+	m.hold = make(chan struct{})
+	typeIn(tt, "Text of NOTE-1", "?")
+	m.publish("NOTE-1", "again")
 	wait(tt, "NOTE-1 again")
-	if v := value(t, tt, "Text of NOTE-1"); v != typed || !strings.Contains(v, "?") {
+	if v := value(t, tt, "Text of NOTE-1"); v != "theirs?" {
 		t.Fatalf("what was being typed became %q", v)
 	}
+	close(m.hold)
 }
 
 // The answer to a save leaves alone what was typed since.
@@ -284,19 +606,18 @@ func TestTypingGoesOnWhileSaving(t *testing.T) {
 	w, tt := show(t, m)
 	open(t, w, tt, "NOTE-1")
 	wait(tt, "NOTE-1 one")
-	tt.Tap("Text of NOTE-1")
-	tt.Type("!")
-	saved := value(t, tt, "Text of NOTE-1")
 	m.hold = make(chan struct{})
-	tt.Tap("Save")
-	tt.Tap("Text of NOTE-1")
-	tt.Type("?")
-	typed := value(t, tt, "Text of NOTE-1")
-	close(m.hold)
-	wait(tt, "NOTE-1 "+saved)
-	tt.WaitUntil(func() bool { _, ok := tt.Find("waiting for an answer"); return !ok }, 0)
-	if v := value(t, tt, "Text of NOTE-1"); v != typed || v == saved {
-		t.Fatalf("%q became %q", typed, v)
+	typeIn(tt, "Text of NOTE-1", "!")
+	typeIn(tt, "Text of NOTE-1", "?")
+	m.hold <- struct{}{}
+	wait(tt, "NOTE-1 one!")
+	if v := value(t, tt, "Text of NOTE-1"); v != "one!?" {
+		t.Fatalf("the field shows %q", v)
+	}
+	m.hold <- struct{}{}
+	wait(tt, "NOTE-1 one!?")
+	if got, want := texts(m.written()), []string{"NOTE-1 one!", "NOTE-1 one!?"}; !slices.Equal(got, want) {
+		t.Fatalf("written %q, want %q", got, want)
 	}
 }
 
@@ -306,15 +627,12 @@ func TestFieldKeepsTheSavedTextUntilTheListHasIt(t *testing.T) {
 	w, tt := show(t, m)
 	open(t, w, tt, "NOTE-1")
 	wait(tt, "NOTE-1 one")
-	tt.Tap("Text of NOTE-1")
-	tt.Type("!")
-	mine := value(t, tt, "Text of NOTE-1")
 	m.fail(notes.ErrUnreachable) // the list stays as it is
 	wait(tt, "This list may be old.")
-	tt.Tap("Save")
-	tt.WaitUntil(func() bool { _, ok := tt.Find("waiting for an answer"); return !ok }, 0)
+	typeIn(tt, "Text of NOTE-1", "!")
+	wait(tt, "Saved")
 	wait(tt, "NOTE-1 one")
-	if v := value(t, tt, "Text of NOTE-1"); v != mine {
+	if v := value(t, tt, "Text of NOTE-1"); v != "one!" {
 		t.Fatalf("the field went back to %q", v)
 	}
 }
@@ -339,27 +657,23 @@ func TestUnknownAddClearsTheDraft(t *testing.T) {
 	}
 }
 
-// Saving a text that is longer than the window leaves its field and button in view.
-func TestLongSaveLeavesFieldAndButtonInView(t *testing.T) {
+// Saving a text that is longer than the window leaves its field and status in view.
+func TestLongSaveLeavesFieldAndStatusInView(t *testing.T) {
 	m := with("one")
 	w, tt := show(t, m)
 	open(t, w, tt, "NOTE-1")
 	wait(tt, "Text of NOTE-1")
-	tt.Tap("Text of NOTE-1")
-	tt.Type(strings.Repeat("a long note ", 100))
+	typeIn(tt, "Text of NOTE-1", strings.Repeat("a long note ", 100))
 	long := value(t, tt, "Text of NOTE-1")
-	tt.Tap("Save")
 	wait(tt, "NOTE-1 "+long)
+	wait(tt, "Saved")
 	field, ok := tt.FindRole(semantics.RoleTextField, "Text of NOTE-1")
 	if !ok {
 		t.Fatal(tt.Dump())
 	}
-	save, ok := tt.FindRole(semantics.RoleButton, "Save")
-	if !ok {
-		t.Fatal(tt.Dump())
-	}
-	if field.Rect.Y < 0 || field.Rect.Y+field.Rect.H > 760 || save.Rect.Y < 0 || save.Rect.Y+save.Rect.H > 760 {
-		t.Fatalf("field at %v, button at %v", field.Rect, save.Rect)
+	status, _ := tt.Find("Saved")
+	if field.Rect.Y < 0 || field.Rect.Y+field.Rect.H > 760 || status.Rect.Y < 0 || status.Rect.Y+status.Rect.H > 760 {
+		t.Fatalf("field at %v, status at %v", field.Rect, status.Rect)
 	}
 }
 
@@ -411,8 +725,7 @@ func TestLongNoteLeavesTheFormInReach(t *testing.T) {
 	low := heading.Rect.Center()
 	low.Y += 500
 	tt.ScrollAt(low, 0, -500, 0)
-	tt.Tap("Text of NOTE-1")
-	tt.Tap("Save")
+	typeIn(tt, "Text of NOTE-1", "!")
 	tt.Tap("New note")
 	tt.Type("short")
 	tt.Tap("Add note")
