@@ -21,7 +21,8 @@ ifneq ($(filter check-public,$(MAKECMDGOALS)),)
 ifneq ($(MAKECMDGOALS),check-public)
 $(error Run make check-public separately from full targets)
 endif
-override PKGS = $(filter-out ./cmd/demo ./cmd/notes-server ./demo/notes/supply,$(patsubst $(MODULE)%,.%,$(ALL)))
+override GLIMMER_PKGS := ./cmd/demo ./cmd/notes-server ./demo/app/notebooks ./demo/app/storage ./demo/notes/supply
+override PKGS = $(filter-out $(GLIMMER_PKGS),$(patsubst $(MODULE)%,.%,$(ALL)))
 override UNIT_REQUIRED :=
 override REPORTS := $(CURDIR)/reports/public
 override RETRIES := --rerun-fails --rerun-fails-max-failures 3 --rerun-fails-abort-on-data-race --rerun-fails-report "$(REPORTS)/unit.reruns"

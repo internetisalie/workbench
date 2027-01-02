@@ -16,10 +16,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/internetisalie/workbench/demo/notes"
 	"github.com/internetisalie/workbench/demo/notes/notestest"
 	"github.com/internetisalie/workbench/demo/notes/supply"
 
 	"code.internetisalie.net/containers"
+	"code.internetisalie.net/glimmer/inject/v2"
 	"code.internetisalie.net/glimmer/inject/v2/observe"
 )
 
@@ -40,7 +42,7 @@ const (
 	imageTag      = "3.22"
 	serverPort    = "7070"
 	listenArg     = "-listen=0.0.0.0:" + serverPort
-	journalArg    = "-file=/tmp/notes"
+	databaseArg   = "-file=/tmp/shared.db"
 	memoryBytes   = 256 << 20
 	cpus          = 1
 )
@@ -72,7 +74,7 @@ func launchServer(t *testing.T, program *containers.Volume) *containers.Resource
 		Ephemeral:  true,
 		User:       fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid()),
 		Entrypoint: []string{entrypoint},
-		Cmd:        []string{listenArg, journalArg},
+		Cmd:        []string{listenArg, databaseArg},
 		Volumes:    []containers.VolumeMount{{Volume: program, Target: programDir, ReadOnly: true}},
 		Limits:     containers.Limits{MemoryBytes: memoryBytes, CPUs: cpus},
 		Ready:      func(address string) error { return ready(t.Context(), address) },
@@ -107,35 +109,57 @@ func purge(t *testing.T, fn func() error) {
 	}
 }
 
+// clients are two components for the server: one directly, one over a line that is cut.
+type clients struct {
+	Direct *inject.Handle[notes.Notes] `inject:"direct"`
+	Shared *inject.Handle[notes.Notes] `inject:"shared"`
+}
+
+// connect runs a container with both clients, and calls test while they run.
+func connect(t *testing.T, direct, shared string, test func(clients)) {
+	t.Helper()
+	observer := observe.New(nil)
+	defer purge(t, func() error { return observer.Close(context.Background()) })
+	app, err := inject.NewContainer("test", observer.NewModule(),
+		inject.Child("direct", observer.NewModule(), supply.FromServer(direct, every)),
+		inject.Child("shared", observer.NewModule(), supply.FromServer(shared, every)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = app.Run(t.Context(), inject.Command{Name: "test", Run: func(_ context.Context, c clients) error {
+		test(c)
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func of(handle *inject.Handle[notes.Notes]) notes.Notes {
+	return supply.Of(handle, func(n notes.Notes) notes.Notes { return n })
+}
+
 func TestServerInContainer(t *testing.T) {
 	server := startServer(t)
 	address := "http://" + server.HostPort()
 	line := notestest.NewLine(t, address)
-	host, err := supply.Start(t.Context(), "test", nil,
-		supply.FromServer("Direct", address, "", every),
-		supply.FromServer("Shared", line.URL, "", every),
-		supply.InFile("Work", filepath.Join(t.TempDir(), "work"), ""),
-		supply.InFile("Home", filepath.Join(t.TempDir(), "home"), ""),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { purge(t, func() error { return host.Close(context.Background()) }) })
-
-	t.Run("behavior", func(t *testing.T) { notestest.Behavior(t, supply.Of(host, "Direct")) })
-	t.Run("lost answer", func(t *testing.T) {
-		notestest.LostAnswer(t, supply.Of(host, "Shared"), line, func() {
-			if err := server.Restart(t.Context(), 5*time.Second); err != nil {
-				t.Fatal(err)
-			}
-			if now := "http://" + server.HostPort(); now != address {
-				t.Fatalf("the server moved from %s to %s", address, now)
-			}
-			for _, instance := range []string{"Work", "Home"} {
-				if view := supply.Health(host, instance); view.State != observe.Ready {
-					t.Errorf("%s: %+v", instance, view)
-				}
-			}
+	connect(t, address, line.URL, func(c clients) {
+		t.Run("behavior", func(t *testing.T) { notestest.Behavior(t, of(c.Direct)) })
+		t.Run("lost answer", func(t *testing.T) {
+			notestest.LostAnswer(t, notestest.Lossy{Service: of(c.Shared), Line: line, Restart: func() {
+				restart(t, server, address)
+			}})
 		})
 	})
+}
+
+// restart restarts the server, which keeps its address and its database.
+func restart(t *testing.T, server *containers.Resource, address string) {
+	t.Helper()
+	if err := server.Restart(t.Context(), 5*time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if now := "http://" + server.HostPort(); now != address {
+		t.Fatalf("the server moved from %s to %s", address, now)
+	}
 }

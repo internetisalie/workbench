@@ -1,8 +1,9 @@
+// Package supply has the demo's supplier of notes on a server, the handler that serves notes
+// to it, and a view of the notes of a running child.
 package supply
 
 import (
 	"bytes"
-	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 
 	"code.internetisalie.net/glimmer/inject/v2"
 	"code.internetisalie.net/glimmer/inject/v2/observe"
+	"code.internetisalie.net/glimmer/log"
 )
 
 const (
@@ -90,10 +92,10 @@ func answer(w http.ResponseWriter, value any, err error) {
 	}
 }
 
-// FromServer is the row of an instance whose notes are on the server at address, an
-// http or https URL. The client looks for the server at least once every interval.
-func FromServer(instance, address, why string, every time.Duration) Row {
-	return Row{Instance: instance, Module: inject.NewModule("notes-server",
+// FromServer is the component for the notes on the server at address, an http or https URL.
+// It offers notes.Notes. The client looks for the server at least once every interval.
+func FromServer(address string, every time.Duration) *inject.Module {
+	return inject.NewModule(log.PackageLoggerName(1),
 		inject.Provide[notes.Notes](func(health *observe.Health) (notes.Notes, error) {
 			return newClient(clientOptions{
 				address: address,
@@ -102,9 +104,9 @@ func FromServer(instance, address, why string, every time.Duration) Row {
 				timeout: context.WithTimeout,
 				http:    &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}},
 			})
-		}, inject.Note(cmp.Or(why, "notes from a server"))),
+		}, inject.Note("notes from a server")),
 		inject.Offers[notes.Notes](),
-	)}
+	)
 }
 
 var errNilComponent = errors.New("nil component")

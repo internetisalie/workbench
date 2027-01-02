@@ -29,6 +29,7 @@ linters:
             - "${base-path}/cmd/notes-server/*.go"
             - "${base-path}/demo/database/*.go"
             - "${base-path}/demo/notes/notebooks/*.go"
+            - "${base-path}/demo/app/**/*.go"
           deny:
             - pkg: github.com/bankai-tensei/gowaku$
               desc: keep the window in cmd/demo
@@ -44,10 +45,15 @@ linters:
               desc: compose the Notes panel in cmd/demo
             - pkg: github.com/internetisalie/workbench/demo/notes/noteslua$
               desc: compose the Notes script in cmd/demo
-        public-providers:
+        public-packages:
           files:
-            - "${base-path}/demo/database/*.go"
-            - "${base-path}/demo/notes/notebooks/*.go"
+            - "${base-path}/*.go"
+            - "${base-path}/**/*.go"
+            - "!${base-path}/cmd/demo/*.go"
+            - "!${base-path}/cmd/notes-server/*.go"
+            - "!${base-path}/demo/app/**/*.go"
+            - "!${base-path}/demo/notes/supply/*.go"
+            - "!${base-path}/demo/notes/integration/*.go"
           deny:
             - pkg: code.internetisalie.net/glimmer$
               desc: keep these packages checkable without private modules

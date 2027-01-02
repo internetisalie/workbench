@@ -319,35 +319,51 @@ func (l *Line) Restore() {
 	l.cut.Store(false)
 }
 
-// LostAnswer checks proof 8 without a window. service reaches its server over line, and
-// restart restarts the server at the same address with the same notes.
-func LostAnswer(t *testing.T, service notes.Notes, line *Line, restart func()) {
-	ctx, request := t.Context(), notes.Request{Number: rand.Text(), Text: "stored " + rand.Text()}
-	line.LoseNextAnswer()
-	if r := service.Write(ctx, request); r.Outcome != notes.Unknown || r.Reason == "" {
-		t.Fatalf("%+v", r)
+// Lossy is a client of a server over a line that a test can cut.
+type Lossy struct {
+	Service notes.Notes // reaches its server over Line
+	Line    *Line
+	Restart func() // restarts the server at the same address with the same notes
+}
+
+// LostAnswer checks proof 8 without a window.
+func LostAnswer(t *testing.T, l Lossy) {
+	request := notes.Request{Number: rand.Text(), Text: "stored " + rand.Text()}
+	lost := loseAnswer(t, l, request)
+	l.Restart()
+	l.Line.Restore()
+	if r := l.Service.Write(t.Context(), request); r != lost {
+		t.Fatalf("%+v, but the lost answer was %+v", r, lost)
 	}
-	if line.Lost() == nil || line.Lost().Outcome != notes.Accepted {
-		t.Fatalf("the server did not store it: %+v", line.Lost())
-	}
-	if l, err := service.List(ctx); !errors.Is(err, notes.ErrUnreachable) {
-		t.Fatalf("%+v, %v", l, err)
-	}
-	if r := service.Write(ctx, request); r.Outcome != notes.Unknown {
-		t.Fatalf("while the line is cut: %+v", r)
-	}
-	restart()
-	line.Restore()
-	if r := service.Write(ctx, request); r != *line.Lost() {
-		t.Fatalf("%+v, but the lost answer was %+v", r, *line.Lost())
-	}
-	list, err := service.List(ctx)
+	list, err := l.Service.List(t.Context())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if n := Count(list, request.Text); n != 1 {
 		t.Fatalf("stored %d times", n)
 	}
+}
+
+// loseAnswer has the server store request and cuts the line before the answer, which it
+// returns. The line stays cut.
+func loseAnswer(t *testing.T, l Lossy, request notes.Request) notes.Result {
+	t.Helper()
+	ctx := t.Context()
+	l.Line.LoseNextAnswer()
+	if r := l.Service.Write(ctx, request); r.Outcome != notes.Unknown || r.Reason == "" {
+		t.Fatalf("%+v", r)
+	}
+	lost := l.Line.Lost()
+	if lost == nil || lost.Outcome != notes.Accepted {
+		t.Fatalf("the server did not store it: %+v", lost)
+	}
+	if list, err := l.Service.List(ctx); !errors.Is(err, notes.ErrUnreachable) {
+		t.Fatalf("%+v, %v", list, err)
+	}
+	if r := l.Service.Write(ctx, request); r.Outcome != notes.Unknown {
+		t.Fatalf("while the line is cut: %+v", r)
+	}
+	return *lost
 }
 
 // Count returns how many notes contain text.
