@@ -54,7 +54,7 @@ An extension has a name and a `Start` function that registers everything. It can
 
 `demo/notes/noteslua/links.lua` is a complete example in about 65 lines.
 
-A script meets fixed limits. Each call into it may use at most 5,000,000 CPU units, 64 MiB of memory and one second. It has the basic functions without `dofile`, `loadfile` and `collectgarbage`, the libraries `string`, `table`, `math` and `utf8`, and `require` for the modules of the product only. It has no files, network or processes. A script that fails is not run again before it is loaded anew. A panel build returns at most 1,000 rows, with at most 262,144 bytes of text in one field and in all rows together; a text field such as a panel title, command name, link pattern or row text fails with an error above 262,144 bytes, and a setting title and its text default together hold at most 262,144 bytes. An error message is kept to 1,024 bytes. Going over a limit fails the script with an error, and the rest of the window stays usable.
+A script meets fixed limits. Each call into it may use at most 5,000,000 CPU units, 64 MiB of memory and one second. It has the basic functions without `dofile`, `loadfile` and `collectgarbage`, and the libraries `string`, `table`, `math` and `utf8`. It has no files, network or processes. A script that fails is not run again before it is loaded anew. A panel build returns at most 1,000 rows, with at most 262,144 bytes of text in one field and in all rows together; a text field such as a panel title, command name, link pattern or row text fails with an error above 262,144 bytes, and a setting title and its text default together hold at most 262,144 bytes. An error message is kept to 1,024 bytes. Going over a limit fails the script with an error, and the rest of the window stays usable.
 
 ## What is missing in the toolkit
 
@@ -66,7 +66,7 @@ A script meets fixed limits. Each call into it may use at most 5,000,000 CPU uni
 6. Keyboard focus can leave the view: a scrolling view does not follow it. Tab can move to a button below the edge, and the view stays where it is.
 7. A plain scrolling view cannot be scrolled with the keyboard. The wheel and the scroll bar move it, so a long text in a panel cannot be read past its edge without a pointer.
 
-In the Lua runtime, the standard libraries can be loaded together only along with `require`. The workbench loads them one by one instead. A runtime that is no longer used is never freed by itself, so the workbench removes its finalizer.
+In the Lua runtime, the standard libraries can be loaded together only along with `require`. A runtime that is no longer used is never freed by itself, so the workbench removes its finalizer.
 
 ## Before step 2
 
