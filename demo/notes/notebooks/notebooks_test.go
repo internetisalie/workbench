@@ -210,8 +210,9 @@ func holdOpen(t *testing.T, access *database.Access, inside func(*sql.Tx) error)
 	t.Helper()
 	held, released := make(chan struct{}), make(chan struct{})
 	var holding sync.WaitGroup
+	ctx := context.WithoutCancel(t.Context()) // t.Context ends before the cleanup does
 	holding.Go(func() {
-		err := access.Transact(t.Context(), func(tx *sql.Tx) error {
+		err := access.Transact(ctx, func(tx *sql.Tx) error {
 			err := inside(tx)
 			close(held)
 			<-released

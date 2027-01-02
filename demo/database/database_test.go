@@ -129,13 +129,15 @@ func TestAFailedCommitIsUnconfirmed(t *testing.T) {
 	}
 }
 
-// hold keeps a transaction of database open until release is called.
+// hold keeps a transaction of database open until release is called, at the latest when the
+// test is cleaned up.
 func hold(t *testing.T, database *Access) (release func()) {
 	t.Helper()
 	held, released := make(chan struct{}), make(chan struct{})
 	var holding sync.WaitGroup
+	ctx := context.WithoutCancel(t.Context()) // t.Context ends before the cleanup does
 	holding.Go(func() {
-		err := database.Transact(t.Context(), func(*sql.Tx) error {
+		err := database.Transact(ctx, func(*sql.Tx) error {
 			close(held)
 			<-released
 			return nil
