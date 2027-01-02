@@ -15,6 +15,7 @@ import (
 
 	"github.com/bankai-tensei/gowaku"
 	"github.com/bankai-tensei/gowaku/core"
+	"github.com/bankai-tensei/gowaku/geom"
 	"github.com/bankai-tensei/gowaku/gowakutest"
 	"github.com/bankai-tensei/gowaku/icons"
 	"github.com/bankai-tensei/gowaku/input"
@@ -466,6 +467,33 @@ func TestAskingAgainTwiceIsOnce(t *testing.T) {
 	e.answers <- workbench.Result{Outcome: workbench.Accepted}
 	tt.WaitUntil(func() bool { _, ok := tt.Find("Ask again"); return ok }, 0)
 	sees(t, tt, "It is not known whether this was done.", true)
+}
+
+// A press of Dismiss that follows one of Ask again leaves the row, which waits again.
+func TestDismissAfterAskingAgainDoesNothing(t *testing.T) {
+	var heard []workbench.Outcome
+	e, tt := newEditor(t, func(e *editor, _ string) gowaku.Widget {
+		return e.panel.Button("Save", control.ButtonNormal, workbench.Request{Title: "Save A", Target: "A", Do: e.does("save"),
+			State: func(r workbench.Result) { heard = append(heard, r.Outcome) }})
+	})
+	tt.Tap("Save")
+	e.answers <- workbench.Result{Outcome: workbench.Unknown}
+	tt.WaitUntil(func() bool { _, ok := tt.Find("Ask again"); return ok }, 0)
+	again, _ := tt.Find("Ask again")
+	dismiss, _ := tt.Find("Dismiss")
+	for _, at := range []geom.Offset{again.Rect.Center(), dismiss.Rect.Center()} { // with no frame between
+		for _, kind := range []core.PointerKind{core.PointerDown, core.PointerUp} {
+			tt.Tree().DispatchPointer(core.PointerEvent{Kind: kind, Pos: at, Button: input.ButtonPrimary})
+		}
+	}
+	tt.Settle()
+	sees(t, tt, "waiting for an answer", true)
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	answered(t, tt)
+	want := []workbench.Outcome{workbench.Waiting, workbench.Unknown, workbench.Waiting, workbench.Accepted}
+	if !slices.Equal(heard, want) {
+		t.Fatalf("heard %q, want %q", heard, want)
+	}
 }
 
 // The view hears only of what it asked for itself, at the record it still shows.

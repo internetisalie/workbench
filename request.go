@@ -252,8 +252,10 @@ func (h *history) remove(q *request) bool {
 	return len(h.requests[key]) < rows
 }
 
+// dismiss takes an answered row away. A press that comes too late, such as one after Ask
+// again, does nothing.
 func (w *Workbench) dismiss(q *request) {
-	if !w.remove(q) {
+	if q.Outcome == Waiting || !w.remove(q) {
 		return
 	}
 	if q.Outcome != Accepted {
