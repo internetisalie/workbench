@@ -495,6 +495,30 @@ func TestDismissAfterAskingAgainDoesNothing(t *testing.T) {
 	}
 }
 
+// A press of Ask again that follows one of Dismiss does not send the request, which is gone.
+func TestAskingAgainAfterDismissDoesNothing(t *testing.T) {
+	var heard []workbench.Outcome
+	e, tt := newEditor(t, func(e *editor, _ string) gowaku.Widget {
+		return e.panel.Button("Save", control.ButtonNormal, workbench.Request{Title: "Save A", Target: "A", Do: e.does("save"),
+			State: func(r workbench.Result) { heard = append(heard, r.Outcome) }})
+	})
+	tt.Tap("Save")
+	e.answers <- workbench.Result{Outcome: workbench.Unknown}
+	tt.WaitUntil(func() bool { _, ok := tt.Find("Ask again"); return ok }, 0)
+	again, _ := tt.Find("Ask again")
+	dismiss, _ := tt.Find("Dismiss")
+	for _, at := range []geom.Offset{dismiss.Rect.Center(), again.Rect.Center()} { // with no frame between
+		for _, kind := range []core.PointerKind{core.PointerDown, core.PointerUp} {
+			tt.Tree().DispatchPointer(core.PointerEvent{Kind: kind, Pos: at, Button: input.ButtonPrimary})
+		}
+	}
+	tt.Settle()
+	want := []workbench.Outcome{workbench.Waiting, workbench.Unknown, ""}
+	if !slices.Equal(heard, want) {
+		t.Fatalf("heard %q, want %q", heard, want)
+	}
+}
+
 // The view hears only of what it asked for itself, at the record it still shows.
 func TestThenIsForTheViewThatAsked(t *testing.T) {
 	var heard int

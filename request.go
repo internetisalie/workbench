@@ -259,7 +259,8 @@ func (w *Workbench) dismiss(q *request) {
 		return
 	}
 	if q.Outcome != Accepted {
-		q.tell(Result{})
+		q.Result = Result{} // a dismissed request has no outcome to ask again about
+		q.tell(q.Result)
 	}
 	w.changed()
 }
