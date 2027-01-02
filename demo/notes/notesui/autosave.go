@@ -81,7 +81,7 @@ func (a *autosave) listRead() {
 func (a *autosave) status(note notes.Note) string {
 	e := a.edits[note.ID]
 	if e == nil {
-		if text, ok := a.saved[note.ID]; ok && text == note.Text {
+		if a.saved[note.ID] == note.Text {
 			return "Saved"
 		}
 		return ""
