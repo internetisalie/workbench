@@ -30,6 +30,7 @@ var (
 
 // Config says where the database is.
 type Config struct {
+	// Path is the file of the database. The path :memory: keeps nothing.
 	Path string `config:"path,default=notes.db"`
 }
 

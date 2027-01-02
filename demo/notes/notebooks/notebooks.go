@@ -76,8 +76,7 @@ func (b book) List(ctx context.Context) (notes.List, error) {
 	return list, nil
 }
 
-// Changes hears of the writes made through the same API. A write by another one is seen
-// when the wait ends.
+// Changes hears of the writes made through the same API.
 func (b book) Changes(ctx context.Context, after notes.Position, wait time.Duration) ([]notes.Change, error) {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
