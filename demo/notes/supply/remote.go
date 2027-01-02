@@ -270,7 +270,7 @@ type remoteRPC struct {
 
 // ask sends one request and reports to the health of the connection how it went.
 func (r *remoteRPC) ask(ctx context.Context, request askRequest) error {
-	bounded, cancel := r.timeout(ctx, request.wait+answerTime)
+	bounded, cancel := r.timeout(ctx, max(request.wait, 0)+answerTime)
 	defer cancel()
 	err := r.send(bounded, request)
 	if err == nil && !request.usable() {
