@@ -347,7 +347,6 @@ workbench.panel {
 `
 
 // The script reads copies of what the service was last listed with.
-// loom:tc LDT-065-REQ#TC-21
 func TestScriptReadsTheNotesLastListed(t *testing.T) {
 	work := newLedger(notes.Note{ID: "NOTE-1", Text: "see NOTE-2"})
 	home := &shelf{notes: []notes.Note{{ID: "NOTE-2", Text: "at home"}}}

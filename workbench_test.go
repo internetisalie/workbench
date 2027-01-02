@@ -151,7 +151,6 @@ func TestRequestForWhatIsNotShownIsRefused(t *testing.T) {
 
 // An acceptance that the opening which asked did not show stays until it is dismissed,
 // over later submissions and reopenings, and the view does not hear of it.
-// loom:tc LDT-065-REQ#TC-15
 func TestAnswerAfterThePanelWasClosed(t *testing.T) {
 	for _, reopened := range []bool{false, true} {
 		name := "answered while closed"
@@ -840,7 +839,6 @@ func TestAnotherRecordStartsAtItsTop(t *testing.T) {
 
 // A press of a button whose input changed since it was drawn does nothing, whether or not
 // it was drawn again in the meantime, and for a key as for the pointer.
-// loom:tc LDT-065-REQ#TC-13
 func TestRevisionReplacedDuringPress(t *testing.T) {
 	var revision uint64
 	e, tt := newEditor(t, func(e *editor, _ string) gowaku.Widget {
@@ -880,7 +878,6 @@ func TestRevisionReplacedDuringPress(t *testing.T) {
 }
 
 // Extensions and panels whose names join to the same text keep their rows and settings apart.
-// loom:tc LDT-065-REQ#TC-17
 func TestNamesThatJoinAlikeStayApart(t *testing.T) {
 	panels := map[string]*workbench.Panel{}
 	settings := map[string]*workbench.Setting[bool]{}
@@ -963,7 +960,6 @@ func (h *heldWork) submit() {
 }
 
 // A request or a worker is either counted and joined, or does not start.
-// loom:tc LDT-065-REQ#TC-25a
 func TestCloseJoinsWhatStartedAndStartsNothingElse(t *testing.T) {
 	over, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -1006,7 +1002,6 @@ func TestCloseJoinsWhatStartedAndStartsNothingElse(t *testing.T) {
 }
 
 // What a loading owns is released once, whichever way it ends, and Drain says what failed.
-// loom:tc LDT-065-REQ#TC-32b
 func TestEveryLoadingIsReleasedOnce(t *testing.T) {
 	released := map[string]int{}
 	broken := errors.New("still held")

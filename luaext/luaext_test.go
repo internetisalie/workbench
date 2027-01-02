@@ -351,7 +351,6 @@ func (s *scripted) failed(reason string) {
 }
 
 // A script that fails is not called again, and takes with it only what is its own.
-// loom:tc LDT-065-REQ#TC-32
 func TestFailedScriptIsNotCalledAgain(t *testing.T) {
 	for fault, reason := range map[string]string{
 		"command": "probe panic", "callback": "bad news", "draw": "no pencil", "limit": "limit of",
@@ -378,7 +377,6 @@ func TestFailedScriptIsNotCalledAgain(t *testing.T) {
 }
 
 // A script that fails while it is loaded leaves nothing but its error.
-// loom:tc LDT-065-REQ#TC-32
 func TestScriptThatDoesNotLoadLeavesNothing(t *testing.T) {
 	for name, source := range map[string]string{
 		"syntax": "workbench.panel{",
@@ -405,7 +403,6 @@ func TestScriptThatDoesNotLoadLeavesNothing(t *testing.T) {
 }
 
 // A script has the libraries that compute, and none that reach outside.
-// loom:tc LDT-065-REQ#TC-32a
 func TestScriptHasNoWayOut(t *testing.T) {
 	const source = `
 		if not (string and table and package) then error("a library is missing") end
@@ -420,7 +417,6 @@ func TestScriptHasNoWayOut(t *testing.T) {
 }
 
 // Each limit stops a script that the others let pass.
-// loom:tc LDT-065-REQ#TC-32a
 func TestEachLimitStopsAScript(t *testing.T) {
 	production := *luaext.Limits
 	t.Cleanup(func() { *luaext.Limits = production })
@@ -464,7 +460,6 @@ type released int
 func (r *released) ReleaseResources(*lua.UserData) { *r++ }
 
 // Every loading's runtime is released once, and runs nothing afterwards.
-// loom:tc LDT-065-REQ#TC-32b
 func TestEveryRuntimeIsReleased(t *testing.T) {
 	w, tt := open(t)
 	p := &probe{ready: make(chan func(), 2)}

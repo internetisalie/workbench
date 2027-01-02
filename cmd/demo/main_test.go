@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/internetisalie/workbench"
@@ -251,7 +252,6 @@ func TestFailedStoreInTheWindow(t *testing.T) {
 }
 
 // The links with the real components, and the script from a file.
-// loom:tc LDT-065-REQ#TC-27
 func TestLinksInTheWindow(t *testing.T) {
 	s := files(t)
 	s.script = filepath.Join(t.TempDir(), "links.lua")
@@ -479,8 +479,33 @@ func (d *closing) close(through func(text string) bool) (asked []string) {
 	return asked
 }
 
+// The closing of the window does not return while a worker runs, so the suppliers outlive it.
+func TestClosingTheWindowWaitsForWorkers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release, closed := make(chan struct{}), make(chan struct{})
+		w := workbench.New(t.Context(), welcome{})
+		err := w.Load(workbench.Extension{Name: "Slow", Start: func(l *workbench.Load) error {
+			l.Go(func(ctx context.Context) { <-ctx.Done(); <-release })
+			return nil
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &closer{w: w, after: func() <-chan time.Time { return make(chan time.Time) }, stderr: io.Discard}
+		var closing sync.WaitGroup
+		closing.Go(func() { c.app().OnClose(); close(closed) })
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Error("the window closed while a worker runs")
+		default:
+		}
+		close(release)
+		closing.Wait()
+	})
+}
+
 // Closing the window sends each waiting text once, before the suppliers stop.
-// loom:tc LDT-065-REQ#TC-22a
 func TestClosingTheWindowSavesWhatIsUnsaved(t *testing.T) {
 	texts := func(t *testing.T, host *supply.Host, instance string) (all []string) {
 		for _, note := range list(t, host, instance).Notes {

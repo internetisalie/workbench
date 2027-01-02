@@ -264,7 +264,6 @@ func TestNoteReplacedDuringPress(t *testing.T) {
 	}
 }
 
-// loom:tc LDT-065-REQ#TC-14
 func TestAutosaveSendsOneTextAtATime(t *testing.T) {
 	m := with("one", "two")
 	w, tt := show(t, m)
@@ -295,7 +294,6 @@ func TestAutosaveSendsOneTextAtATime(t *testing.T) {
 	}
 }
 
-// loom:tc LDT-065-REQ#TC-14
 func TestAutosaveKeepsATextThatNoStoreTakes(t *testing.T) {
 	m := with("one")
 	w, tt := show(t, m)
@@ -313,7 +311,6 @@ func TestAutosaveKeepsATextThatNoStoreTakes(t *testing.T) {
 	}
 }
 
-// loom:tc LDT-065-REQ#TC-16
 func TestFieldShowsTheTextUntilTheListHasIt(t *testing.T) {
 	edited := func(t *testing.T, prepare func(*memory)) (*memory, *gowakutest.Tester) {
 		m := with("one", "two")
@@ -373,7 +370,6 @@ func TestFieldShowsTheTextUntilTheListHasIt(t *testing.T) {
 	})
 }
 
-// loom:tc LDT-065-REQ#TC-19
 func TestLostSaveIsAskedAgainOnlyOnRequest(t *testing.T) {
 	m := with("one")
 	m.unsure = true
@@ -414,6 +410,89 @@ func TestLostSaveIsAskedAgainOnlyOnRequest(t *testing.T) {
 	}
 }
 
+// Closing sends the text that waits behind an uncertain save, which the open window holds back.
+func TestCloseSendsTheTextBehindAnUncertainSave(t *testing.T) {
+	m := with("one")
+	m.unsure = true
+	w, tt := show(t, m)
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "NOTE-1 one")
+	replace(tt, "Text of NOTE-1", "tea")
+	wait(tt, "Save uncertain")
+	replace(tt, "Text of NOTE-1", "milk")
+	w.Close()
+	if err := workbench.Drain(t.Context(), w); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := texts(m.calls()), []string{"NOTE-1 tea", "NOTE-1 milk"}; !slices.Equal(got, want) {
+		t.Fatalf("asked %q, want %q", got, want)
+	}
+}
+
+// A field that is emptied after a save stays empty when the list has the saved text.
+func TestEmptiedFieldStaysWhenTheListHasTheSavedText(t *testing.T) {
+	m := with("one")
+	w, tt := show(t, m)
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "NOTE-1 one")
+	stall(tt, m)
+	replace(tt, "Text of NOTE-1", "mine")
+	wait(tt, "Saved")
+	replace(tt, "Text of NOTE-1", "")
+	m.fail(nil)
+	wait(tt, "NOTE-1 mine")
+	if v := value(t, tt, "Text of NOTE-1"); v != "" {
+		t.Fatalf("the field went back to %q", v)
+	}
+}
+
+// ahead accepts a write that no list has yet.
+type ahead struct{ *memory }
+
+func (ahead) Write(context.Context, notes.Request) notes.Result {
+	return notes.Result{Outcome: notes.Accepted}
+}
+
+// A list that could not be read says nothing of the saved text, so the field keeps it.
+func TestFieldKeepsTheSavedTextWhenTheListFails(t *testing.T) {
+	m := with("one")
+	w, tt := show(t, ahead{memory: m})
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "NOTE-1 one")
+	replace(tt, "Text of NOTE-1", "mine")
+	wait(tt, "Saved")
+	stall(tt, m)
+	if v := value(t, tt, "Text of NOTE-1"); v != "mine" {
+		t.Fatalf("the field went back to %q", v)
+	}
+}
+
+// Dismissing the row of an older save does not let another one out beside the latest.
+func TestDismissOfAnOlderSaveLeavesTheLatestWaiting(t *testing.T) {
+	m := with("one", "two")
+	m.refuse = "no room"
+	w, tt := show(t, m)
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "NOTE-1 one")
+	replace(tt, "Text of NOTE-1", "a")
+	wait(tt, "Save failed: no room")
+	m.refuse, m.hold = "", make(chan struct{})
+	replace(tt, "Text of NOTE-1", "b")
+	called(tt, m, 2)
+	tt.Tap("Dismiss")
+	open(t, w, tt, "NOTE-2")
+	replace(tt, "Text of NOTE-2", "c")
+	waiting := len(tt.FindAll("waiting for an answer"))
+	close(m.hold) // also if the test fails, since closing the window waits for the saves
+	called(tt, m, 3)
+	if waiting != 1 {
+		t.Fatalf("%d saves waited at once", waiting)
+	}
+	if got, want := texts(m.calls()), []string{"NOTE-1 a", "NOTE-1 b", "NOTE-2 c"}; !slices.Equal(got, want) {
+		t.Fatalf("asked %q, want %q", got, want)
+	}
+}
+
 // drafted returns a panel with a draft of a new note, and the keyboard on Add note.
 func drafted(t *testing.T, m *memory, draft string) (*workbench.Workbench, *gowakutest.Tester) {
 	t.Helper()
@@ -429,7 +508,6 @@ func drafted(t *testing.T, m *memory, draft string) (*workbench.Workbench, *gowa
 }
 
 // Neither a press by pointer nor one by key adds a draft that changed since it was drawn.
-// loom:tc LDT-065-REQ#TC-13
 func TestAddOfAChangedDraftDoesNothing(t *testing.T) {
 	// inField changes the draft from the button and comes back, with no frame drawn.
 	inField := func(tt *gowakutest.Tester, change func()) {
@@ -484,7 +562,6 @@ func nothing(t *testing.T, tt *gowakutest.Tester, m *memory, draft string) {
 	}
 }
 
-// loom:tc LDT-065-REQ#TC-13
 func TestAddPressedTwiceWritesOnce(t *testing.T) {
 	m := with()
 	m.hold = make(chan struct{})
@@ -502,8 +579,22 @@ func TestAddPressedTwiceWritesOnce(t *testing.T) {
 	}
 }
 
+// The answer to Add note leaves a draft alone that was changed while it was on its way.
+func TestAnswerLeavesADraftThatWasChangedMeanwhile(t *testing.T) {
+	m := with()
+	m.hold = make(chan struct{})
+	_, tt := drafted(t, m, "a")
+	tt.Tap("Add note")
+	called(tt, m, 1)
+	typeIn(tt, "New note", "b")
+	close(m.hold)
+	lacks(tt, "waiting for an answer")
+	if v := value(t, tt, "New note"); v != "ab" {
+		t.Fatalf("the draft is %q, want %q", v, "ab")
+	}
+}
+
 // The answer to Add note that no opening showed stays, and the draft is cleared all the same.
-// loom:tc LDT-065-REQ#TC-15
 func TestPanelClosedBeforeTheAnswer(t *testing.T) {
 	for _, reopened := range []bool{false, true} {
 		name := "answered while closed"
