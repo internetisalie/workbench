@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"sync"
@@ -401,6 +402,21 @@ func TestPicture(t *testing.T) {
 	wait(tt, "NOTE-1 is in:", true)
 	tt.Unhover()
 	tt.SaveScreenshot(picturePath(t))
+}
+
+// The sample log shows a line with its time on each stream.
+func TestSampleLogInTheWindow(t *testing.T) {
+	s := files(t)
+	s.shared = offlineURL
+	_, tt := window(t, s, gowakutest.Options{})
+	tt.Tap("Sample log")
+	for _, line := range []string{"stdout  Sample line 1", "stderr  Sample warning 1"} {
+		shown := regexp.MustCompile(`^\d\d:\d\d:\d\d\.\d{3}  ` + line + `$`)
+		tt.WaitUntil(func() bool {
+			_, ok := tt.FindFunc(func(n *gowakutest.Node) bool { return shown.MatchString(n.Label) })
+			return ok
+		}, 20*time.Second)
+	}
 }
 
 // gate holds each write to the server until the test lets it through, or ends it.

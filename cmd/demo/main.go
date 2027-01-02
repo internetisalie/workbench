@@ -22,6 +22,7 @@ import (
 	"github.com/internetisalie/workbench/demo/notes/noteslua"
 	"github.com/internetisalie/workbench/demo/notes/notesui"
 	"github.com/internetisalie/workbench/demo/notes/supply"
+	"github.com/internetisalie/workbench/demo/samplelog"
 
 	"code.internetisalie.net/glimmer/inject/v2"
 	"code.internetisalie.net/glimmer/inject/v2/observe"
@@ -56,8 +57,8 @@ func (s settings) table() []supply.Row {
 	return append(rows, supply.InFile(shared, s.shared, "-shared is a file"))
 }
 
-// extensions has one panel for each instance, and what loads the extension in Lua. The
-// window closes once quit ends.
+// extensions has one panel for each instance, what loads the extension in Lua, and the
+// sample log. The window closes once quit ends.
 func extensions(quit context.Context, w *workbench.Workbench, host *supply.Host, s settings) []workbench.Extension {
 	all := []workbench.Extension{scripts(quit, w, host, s)}
 	picture := map[string]*paint.Path{work: icons.Document(), home: icons.Home(), shared: shareIcon()}
@@ -78,7 +79,7 @@ func extensions(quit context.Context, w *workbench.Workbench, host *supply.Host,
 			},
 		}))
 	}
-	return all
+	return append(all, samplelog.New())
 }
 
 // scripts loads the extension in Lua, and has commands to do so again and to unload it. It

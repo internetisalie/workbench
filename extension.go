@@ -78,8 +78,9 @@ type PanelOptions struct {
 	Icon  *paint.Path
 	Side  Side
 	// Build draws the panel at a record, which is empty for the panel itself. It must not
-	// do anything else. The panel scrolls, so what Build returns takes the height it needs;
-	// a part that is to fill or scroll by itself needs a height of its own.
+	// do anything else, and it returns a widget. The panel scrolls, so what Build returns
+	// takes the height it needs; content that is to take the panel's height, and scroll by
+	// itself, is returned as a Fill.
 	Build func(record string) gowaku.Widget
 }
 

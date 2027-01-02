@@ -27,7 +27,7 @@ The first review found four things to correct, and the demo was tried in a real 
 - **Links are left out where the Markdown is unclear**, for example in a paragraph with HTML or in `a**NOTE-1**b`. In about one of 9,000 texts of random marks, a link still showed as its source.
 - **Links are worked out each time the window is drawn.** That is fine for a few texts. A long conversation needs a cache.
 - **Only the first 64 KiB of a text are searched for links**, up to the end of a paragraph.
-- **A panel scrolls as a whole.** A part that is to scroll by itself, such as a long list, needs a height of its own. Something that fills the panel, such as a conversation, has no way to ask for that yet.
+- **A panel scrolls as a whole, unless a Go panel returns a `Fill`.** A `workbench.Fill` takes the panel's height and scrolls by itself, as the log viewer does. A Lua panel has no way to ask for that.
 - Links that authors write themselves do nothing when pressed.
 
 ## The extension points, for an author
@@ -40,7 +40,9 @@ An extension has a name and a `Start` function that registers everything. It can
 | Command | `l.Command(Command{Name, Shortcut, Run})` | `workbench.command{name, run}` |
 | Link | `l.Link(Link{Pattern, Targets})` | `workbench.link{pattern, targets}` |
 | Setting | `Declare(l, title, default)`, then `Value` | `workbench.setting(title, default)`, which returns a function |
+| Log | `logs.New(l, open)`, then `View` in a `workbench.Fill` | none |
 
+- **Logs.** An extension hands the log viewer a live source, and the viewer draws it: the rows, a filter, copying and following the end. Only the rows in view are built, so a selection with the mouse lasts while the rows at both its ends are in view; Copy logs takes every line that matches the filter. [`demo/samplelog/samplelog.go`](../demo/samplelog/samplelog.go) is a complete example.
 - **Effects** go through `panel.Button` or `panel.Submit` with a `Request`. The workbench checks the target, does it once and shows the outcome. While a request for a target waits for its answer, the panel takes no other one for it.
 - **Outcomes are kept.** An accepted one leaves by itself only if the opening of the panel that asked is still shown. Every other outcome stays until the user presses Dismiss, also when the panel was closed in the meantime. `Request.State` hears each change, whether the panel is open or not; `Request.Then` only while the view that asked is there.
 - **A button drawn for old input does nothing.** Set `Request.Revision` to a number that changes whenever that input does.
@@ -72,4 +74,3 @@ In the Lua runtime, the standard libraries can be loaded together only along wit
 
 - Decide what a Lua panel can show and ask for.
 - Decide what the limit for the size is from here on.
-- Decide how a panel can fill its height, for the conversation view.

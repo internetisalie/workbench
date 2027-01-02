@@ -130,6 +130,17 @@ func (b railButton) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	return overlay.Tooltip{Message: p.options.Title, Beside: true, Child: press}
 }
 
+// Fill is a panel's content that takes the panel's height instead of scrolling with it,
+// such as a list that scrolls by itself. A panel's Build returns the Fill itself, not
+// inside another widget.
+type Fill struct {
+	gowaku.StatelessBase
+	Child gowaku.Widget
+}
+
+// Build implements gowaku.StatelessWidget.
+func (f Fill) Build(gowaku.BuildContext) gowaku.Widget { return f.Child }
+
 // panelKey tells one opening of a panel from the next, and a failed one from a working one.
 type panelKey struct {
 	panel   *Panel
@@ -174,10 +185,7 @@ func (s *panelFrameState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 				Child: basic.Text{Content: p.options.Title, Style: th.Text.Title.WithMaxLines(1)}}},
 			control.Button{Label: "Close " + p.options.Title, Icon: icons.Close(), HideLabel: true, Style: control.ButtonQuiet, OnPress: s.close},
 		}},
-		basic.Expanded{Child: basic.Scroll{Controller: &p.scroll, Child: core.ErrorBoundary{
-			Child:   panelBody{panel: p, record: p.record},
-			OnPanic: p.load.drawFailed,
-		}}},
+		basic.Expanded{Child: core.ErrorBoundary{Child: panelBody{panel: p, record: p.record}, OnPanic: p.load.drawFailed}},
 	}
 	if requests := w.requests[p.key()]; len(requests) > 0 {
 		var views []gowaku.Widget
@@ -215,10 +223,18 @@ type panelBody struct {
 
 // A loading that has failed in this frame is not called; one that has ended shows why.
 func (b panelBody) Build(gowaku.BuildContext) gowaku.Widget {
-	if l := b.panel.load; l.failing && !l.ended {
+	p := b.panel
+	if l := p.load; l.failing && !l.ended {
 		return basic.SizedBox{}
 	}
-	return b.panel.options.Build(b.record)
+	switch built := p.options.Build(b.record).(type) {
+	case nil:
+		panic(errors.New("a panel's Build returned no widget"))
+	case Fill:
+		return built
+	default:
+		return basic.Scroll{Controller: &p.scroll, Child: built}
+	}
 }
 
 type failure struct {

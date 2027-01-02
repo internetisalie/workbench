@@ -19,6 +19,7 @@ import (
 	"github.com/bankai-tensei/gowaku/gowakutest"
 	"github.com/bankai-tensei/gowaku/icons"
 	"github.com/bankai-tensei/gowaku/input"
+	"github.com/bankai-tensei/gowaku/layout"
 	"github.com/bankai-tensei/gowaku/semantics"
 	"github.com/bankai-tensei/gowaku/widgets/basic"
 	"github.com/bankai-tensei/gowaku/widgets/control"
@@ -827,6 +828,68 @@ func TestPanelScrolls(t *testing.T) {
 		t.Fatal("the end of the panel is out of reach")
 	}
 	tt.Tap("Close Long") // which did not scroll away
+}
+
+// A Fill has the panel's height, also above the row of a request.
+func TestFillTakesThePanelsHeight(t *testing.T) {
+	var panel *workbench.Panel
+	w := workbench.New(t.Context(), basic.Text{Content: "home"})
+	err := w.Load(workbench.Extension{Name: "Tall", Start: func(l *workbench.Load) error {
+		panel = l.Panel(workbench.PanelOptions{ID: "main", Title: "Tall", Icon: icons.File(), Build: func(string) gowaku.Widget {
+			return workbench.Fill{Child: basic.Column{Cross: layout.CrossStart, Children: []gowaku.Widget{
+				basic.Text{Content: "at the top"},
+				basic.Expanded{Child: basic.SizedBox{}},
+				basic.Text{Content: "at the end"},
+			}}}
+		}})
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := workbench.MinSize
+	tt := gowakutest.New(t, w.Window(), gowakutest.Options{Width: size.W, Height: size.H, Fonts: [][]byte{goregular.TTF}})
+	tt.Tap("Tall")
+	end := func() float32 {
+		t.Helper()
+		n, ok := tt.Find("at the end")
+		if !ok {
+			t.Fatal(tt.Dump())
+		}
+		return n.Rect.Y + n.Rect.H
+	}
+	const padding = 12
+	if got, want := end(), size.H-padding; got != want {
+		t.Fatalf("the content ends at %v, want %v\n%s", got, want, tt.Dump())
+	}
+	panel.Submit(workbench.Request{Title: "Ask", Do: func(context.Context, string) workbench.Result {
+		return workbench.Result{Outcome: workbench.Refused, Reason: "no"}
+	}})
+	tt.WaitUntil(func() bool { _, ok := tt.Find("refused: no"); return ok }, 0)
+	requests, ok := tt.Find("Requests")
+	if !ok || end() != requests.Rect.Y-padding {
+		t.Fatalf("the content ends at %v, above requests at %v\n%s", end(), requests.Rect.Y, tt.Dump())
+	}
+}
+
+// A panel that builds nothing fails its extension, and no other.
+func TestAPanelWithoutContentFails(t *testing.T) {
+	works := new(records)
+	w, tt := open(t, works.extension("Files", workbench.Right))
+	if err := w.Load(workbench.Extension{Name: "Empty", Start: func(l *workbench.Load) error {
+		l.Panel(workbench.PanelOptions{ID: "main", Title: "Empty", Icon: icons.File(), Build: func(string) gowaku.Widget { return nil }})
+		return nil
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	tt.Settle()
+	tt.Tap("Empty")
+	sees(t, tt, "Empty has failed.", true)
+	if !containing(tt, "a panel's Build returned no widget") {
+		t.Fatalf("the reason is not shown\n%s", tt.Dump())
+	}
+	tt.Tap("Files")
+	sees(t, tt, "Files shows ", true)
 }
 
 // Another record starts at its top, and the same one stays where it is.
