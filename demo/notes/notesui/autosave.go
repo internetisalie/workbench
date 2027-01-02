@@ -111,17 +111,14 @@ func send(x *extension) {
 	x.saves.waiting = slices.DeleteFunc(x.saves.waiting, func(other string) bool { return other == id })
 	r := x.write(id, e.text)
 	r.Target = id
-	r.State = func(result workbench.Result) { heard(x, id, save, result) }
+	r.State = func(result workbench.Result) { // also with the panel closed
+		if e := x.saves.edits[id]; e != nil && e.save == save {
+			e.result = result
+		}
+		send(x)
+	}
 	// It does not go out only once the loading has stopped, and then nothing is left to keep.
 	x.panel.SubmitAlways(r)
-}
-
-// heard takes what the workbench says of a save, and sends what waits.
-func heard(x *extension, id string, save int, result workbench.Result) {
-	if e := x.saves.edits[id]; e != nil && e.save == save {
-		e.result = result
-	}
-	send(x)
 }
 
 // beforeClose sends what waits, and reports whether a save has no answer yet.
