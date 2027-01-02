@@ -134,7 +134,7 @@ func (x *extension) add() workbench.Request {
 	r.Revision = func() uint64 { return x.revision }
 	r.State = func(result workbench.Result) {
 		x.adding.hear(text, result.Outcome)
-		stored :=result.Outcome == workbench.Accepted || result.Outcome == workbench.Unknown
+		stored := result.Outcome == workbench.Accepted || result.Outcome == workbench.Unknown
 		if stored && x.revision == submitted {
 			x.setDraft("")
 		}
