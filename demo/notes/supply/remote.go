@@ -24,20 +24,25 @@ const (
 	answerTime = 5 * time.Second // beyond the time a request asks the server to wait
 	maxWait    = 30 * time.Second
 	maxBody    = 1 << 20
+
+	expectedPolls = 3 // how many polls may be missed before the connection counts as silent
+
+	notesPath   = "/notes"
+	changesPath = "/notes/changes"
 )
 
 // Handler serves service to the clients that FromServer supplies. It knows no users, so
 // whoever reaches it can read and write.
 func Handler(service notes.Notes) http.Handler {
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /notes", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+notesPath, func(w http.ResponseWriter, r *http.Request) {
 		list, err := service.List(r.Context())
 		if list.Notes == nil {
 			list.Notes = []notes.Note{} // so that a client can tell none from no answer
 		}
 		answer(w, list, err)
 	})
-	mux.HandleFunc("GET /notes/changes", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("GET "+changesPath, func(w http.ResponseWriter, r *http.Request) {
 		after, err := strconv.Atoi(r.FormValue("after"))
 		wait, waitErr := time.ParseDuration(r.FormValue("wait"))
 		if err = errors.Join(err, waitErr); err != nil {
@@ -50,7 +55,7 @@ func Handler(service notes.Notes) http.Handler {
 		}
 		answer(w, changes, err)
 	})
-	mux.HandleFunc("POST /notes", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST "+notesPath, func(w http.ResponseWriter, r *http.Request) {
 		var request notes.Request
 		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBody)).Decode(&request); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -77,38 +82,73 @@ func answer(w http.ResponseWriter, value any, err error) {
 // http or https URL. The client looks for the server at least once every interval.
 func FromServer(instance, address, why string, every time.Duration) Row {
 	return Row{Instance: instance, Module: inject.NewModule("notes-server",
-		inject.Provide[notes.Notes](func(ctx context.Context, health *observe.Health) notes.Notes {
-			connection := health.Part("connection", false)
-			connection.Expect(3*every + answerTime)
-			return &client{
-				address: address, every: every, ctx: ctx, connection: connection,
-				http: &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}},
-			}
+		inject.Provide[notes.Notes](func(health *observe.Health) (notes.Notes, error) {
+			return newClient(clientOptions{
+				address: address,
+				every:   every,
+				health:  health,
+				timeout: context.WithTimeout,
+				http:    &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment}},
+			})
 		}, inject.Note(cmp.Or(why, "notes from a server"))),
 		inject.Offers[notes.Notes](),
 	)}
 }
 
-// client is notes.Notes by way of a server.
-type client struct {
-	address    string
-	every      time.Duration
-	ctx        context.Context
-	connection *observe.Health
-	http       *http.Client
-	watch      sync.WaitGroup
+var errNilComponent = errors.New("nil component")
+
+type timeoutFunc = func(context.Context, time.Duration) (context.Context, context.CancelFunc)
+
+type httpDoer interface {
+	Do(*http.Request) (*http.Response, error)
+	CloseIdleConnections()
 }
 
-// Startup does not wait for the server: that it is away is a state, not a failed start.
-func (c *client) Startup() error {
+type reporter interface {
+	Report(observe.State, string)
+}
+
+type clientOptions struct {
+	address string
+	every   time.Duration
+	health  *observe.Health
+	timeout timeoutFunc // bounds each request and the pause between two polls
+	http    httpDoer
+}
+
+func newClient(options clientOptions) (*client, error) {
+	switch {
+	case options.health == nil:
+		return nil, fmt.Errorf("new client: health: %w", errNilComponent)
+	case options.timeout == nil:
+		return nil, fmt.Errorf("new client: timeout: %w", errNilComponent)
+	case options.http == nil:
+		return nil, fmt.Errorf("new client: http client: %w", errNilComponent)
+	}
+	connection := options.health.Part("connection", false)
+	connection.Expect(expectedPolls*options.every + answerTime)
+	return &client{
+		every: options.every,
+		rpc: &remoteRPC{
+			address: options.address, connection: connection,
+			http: options.http, timeout: options.timeout,
+		},
+	}, nil
+}
+
+// client is notes.Notes by way of a server.
+type client struct {
+	every time.Duration
+	rpc   *remoteRPC
+	watch sync.WaitGroup
+}
+
+// StartupContext polls the server until ctx ends, so that the health of the connection is
+// known. It does not wait for the server: that it is away is a state, not a failed start.
+func (c *client) StartupContext(ctx context.Context) error {
 	c.watch.Go(func() {
-		for c.ctx.Err() == nil {
-			_, _ = c.List(c.ctx) // what it finds goes to the health of the connection
-			select {
-			case <-time.After(c.every):
-			case <-c.ctx.Done():
-			}
-		}
+		defer recoverPoll(c.rpc.connection)
+		c.poll(ctx)
 	})
 	return nil
 }
@@ -116,13 +156,32 @@ func (c *client) Startup() error {
 // Shutdown ends the client and leaves the server alone.
 func (c *client) Shutdown() error {
 	c.watch.Wait()
-	c.http.CloseIdleConnections()
+	c.rpc.http.CloseIdleConnections()
 	return nil
 }
 
-func (c *client) List(ctx context.Context) (list notes.List, err error) {
-	err = c.ask(ctx, 0, http.MethodGet, "/notes", nil, &list, func() bool {
-		return list.Notes != nil && !slices.ContainsFunc(list.Notes, incomplete)
+func (c *client) poll(ctx context.Context) {
+	for ctx.Err() == nil {
+		_, _ = c.List(ctx) // what it finds goes to the health of the connection
+		pause, cancel := c.rpc.timeout(ctx, c.every)
+		<-pause.Done()
+		cancel()
+	}
+}
+
+func recoverPoll(connection reporter) {
+	if v := recover(); v != nil {
+		connection.Report(observe.Failed, fmt.Sprintf("health watcher panicked: %v", v))
+	}
+}
+
+func (c *client) List(ctx context.Context) (notes.List, error) {
+	var list notes.List
+	err := c.rpc.ask(ctx, askRequest{
+		method: http.MethodGet,
+		path:   notesPath,
+		into:   &list,
+		usable: func() bool { return list.Notes != nil && !slices.ContainsFunc(list.Notes, incomplete) },
 	})
 	if err != nil {
 		return notes.List{}, err
@@ -130,15 +189,14 @@ func (c *client) List(ctx context.Context) (list notes.List, err error) {
 	return list, nil
 }
 
-func (c *client) Changes(ctx context.Context, after notes.Position, wait time.Duration) (changes []notes.Change, err error) {
-	path := fmt.Sprintf("/notes/changes?after=%d&wait=%s", after, wait)
-	err = c.ask(ctx, wait, http.MethodGet, path, nil, &changes, func() bool {
-		for i, change := range changes {
-			if change.At != after+notes.Position(i+1) || incomplete(change.Note) {
-				return false
-			}
-		}
-		return changes != nil
+func (c *client) Changes(ctx context.Context, after notes.Position, wait time.Duration) ([]notes.Change, error) {
+	var changes []notes.Change
+	err := c.rpc.ask(ctx, askRequest{
+		wait:   wait,
+		method: http.MethodGet,
+		path:   fmt.Sprintf("%s?after=%d&wait=%s", changesPath, after, wait),
+		into:   &changes,
+		usable: func() bool { return validChanges(after, changes) },
 	})
 	if err != nil {
 		return nil, err
@@ -148,13 +206,17 @@ func (c *client) Changes(ctx context.Context, after notes.Position, wait time.Du
 
 // Write cannot tell a request that never arrived from one whose answer was lost: also
 // when there is no connection, an earlier attempt with this number may have succeeded.
-func (c *client) Write(ctx context.Context, request notes.Request) (result notes.Result) {
+func (c *client) Write(ctx context.Context, request notes.Request) notes.Result {
 	if err := request.Check(); err != nil {
 		return notes.Result{Outcome: notes.Refused, Reason: err.Error()}
 	}
-	err := c.ask(ctx, 0, http.MethodPost, "/notes", request, &result, func() bool {
-		return result.Outcome == notes.Accepted && !incomplete(result.Note) ||
-			(result.Outcome == notes.Refused || result.Outcome == notes.Unknown) && result.Reason != ""
+	var result notes.Result
+	err := c.rpc.ask(ctx, askRequest{
+		method: http.MethodPost,
+		path:   notesPath,
+		body:   request,
+		into:   &result,
+		usable: func() bool { return validResult(result) },
 	})
 	if err != nil {
 		return notes.Result{Outcome: notes.Unknown, Reason: err.Error()}
@@ -162,53 +224,88 @@ func (c *client) Write(ctx context.Context, request notes.Request) (result notes
 	return result
 }
 
+func validChanges(after notes.Position, changes []notes.Change) bool {
+	for i, change := range changes {
+		if change.At != after+notes.Position(i+1) || incomplete(change.Note) {
+			return false
+		}
+	}
+	return changes != nil
+}
+
+func validResult(result notes.Result) bool {
+	if result.Outcome == notes.Accepted {
+		return !incomplete(result.Note)
+	}
+	return (result.Outcome == notes.Refused || result.Outcome == notes.Unknown) && result.Reason != ""
+}
+
 func incomplete(n notes.Note) bool { return n.ID == "" || n.Text == "" }
 
 var errAnswer = errors.New("the server answered")
 
-// ask sends one request and reports to the health of the connection how it went. An answer
-// counts only if usable accepts what was read into into.
-func (c *client) ask(ctx context.Context, wait time.Duration, method, path string, body, into any, usable func() bool) error {
-	bounded, cancel := context.WithTimeout(ctx, wait+answerTime)
+type askRequest struct {
+	wait   time.Duration
+	method string
+	path   string
+	body   any
+	into   any
+	usable func() bool // whether what was read into into counts as an answer
+}
+
+type remoteRPC struct {
+	address    string
+	connection reporter
+	http       httpDoer
+	timeout    timeoutFunc
+}
+
+// ask sends one request and reports to the health of the connection how it went.
+func (r *remoteRPC) ask(ctx context.Context, request askRequest) error {
+	bounded, cancel := r.timeout(ctx, request.wait+answerTime)
 	defer cancel()
-	err := c.send(bounded, method, path, body, into)
-	if err == nil && !usable() {
+	err := r.send(bounded, request)
+	if err == nil && !request.usable() {
 		err = fmt.Errorf("%w with something that makes no sense", errAnswer)
 	}
 	switch {
 	case err == nil || errors.Is(err, notes.ErrTooOld):
-		c.connection.Report(observe.Ready, "")
+		r.connection.Report(observe.Ready, "")
 		return err
 	case errors.Is(err, errAnswer): // it can be reached
-		c.connection.Report(observe.Failed, err.Error())
+		r.connection.Report(observe.Failed, err.Error())
 		return err
 	case ctx.Err() == nil: // otherwise the caller gave up, which says nothing about the server
-		c.connection.Report(observe.Unreachable, err.Error())
+		r.connection.Report(observe.Unreachable, err.Error())
 	}
 	return fmt.Errorf("%w: %w", notes.ErrUnreachable, err)
 }
 
-func (c *client) send(ctx context.Context, method, path string, body, into any) error {
+func (r *remoteRPC) send(ctx context.Context, request askRequest) error {
 	var content bytes.Buffer
-	if body != nil { // a server notices that a client has gone only once it has read the body
-		if err := json.NewEncoder(&content).Encode(body); err != nil {
-			return err
+	if request.body != nil { // a server notices that a client has gone only once it has read the body
+		if err := json.NewEncoder(&content).Encode(request.body); err != nil {
+			return fmt.Errorf("encode the request: %w", err)
 		}
 	}
-	request, err := http.NewRequestWithContext(ctx, method, c.address+path, &content)
+	outgoing, err := http.NewRequestWithContext(ctx, request.method, r.address+request.path, &content)
 	if err != nil {
-		return err
+		return fmt.Errorf("build the request: %w", err)
 	}
-	response, err := c.http.Do(request)
+	response, err := r.http.Do(outgoing)
 	if err != nil {
-		return err
+		return fmt.Errorf("send the request: %w", err)
 	}
 	defer func() { _ = response.Body.Close() }()
+	return decodeResponse(response, request.into)
+}
+
+func decodeResponse(response *http.Response, into any) error {
 	switch response.StatusCode {
 	case http.StatusOK:
 		content, err := io.ReadAll(response.Body)
 		if err != nil {
-			return err // cut off on the way
+			return fmt.Errorf("read the answer: %w", err) // cut off on the way
 		}
 		if err = json.Unmarshal(content, into); err != nil {
 			return fmt.Errorf("%w with something else than notes: %w", errAnswer, err)

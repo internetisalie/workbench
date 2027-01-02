@@ -15,6 +15,7 @@ require (
 	github.com/internetisalie/golua v0.5.0-internetisalie.8
 	github.com/yuin/goldmark v1.8.8
 	golang.org/x/image v0.47.0
+	modernc.org/sqlite v1.64.0
 )
 
 require (

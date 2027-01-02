@@ -14,8 +14,11 @@ make check-public
 
 **Public checks** use the same `make check-public` as GitHub. Formatting covers
 the repository. Make lists packages without loading imports and leaves out only
-the consumers that need private Glimmer. New packages in the main module join
-automatically. Run this target on its own, without a private checkout.
+the consumers that need private Glimmer: `cmd/demo`, `cmd/notes-server` and
+`demo/notes/supply`. Everything else is checked, the SQLite database in
+`demo/database` and the notebooks on it in `demo/notes/notebooks` included. New
+packages in the main module join automatically. Run this target on its own,
+without a private checkout.
 
 **Full checks** require a clean Git checkout of Glimmer in `../glimmer` at the
 tag required by `go.mod`, including the tag itself. Use an account with access
