@@ -7,10 +7,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
+	"os/signal"
 	"runtime"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/internetisalie/workbench"
@@ -52,9 +56,10 @@ func (s settings) table() []supply.Row {
 	return append(rows, supply.InFile(shared, s.shared, "-shared is a file"))
 }
 
-// extensions has one panel for each instance, and what loads the extension in Lua.
-func extensions(w *workbench.Workbench, host *supply.Host, s settings) []workbench.Extension {
-	all := []workbench.Extension{scripts(w, host, s)}
+// extensions has one panel for each instance, and what loads the extension in Lua. The
+// window closes once quit ends.
+func extensions(quit context.Context, w *workbench.Workbench, host *supply.Host, s settings) []workbench.Extension {
+	all := []workbench.Extension{scripts(quit, w, host, s)}
 	picture := map[string]*paint.Path{work: icons.Document(), home: icons.Home(), shared: shareIcon()}
 	for i, instance := range []string{work, home, shared} {
 		side := workbench.Left
@@ -76,8 +81,9 @@ func extensions(w *workbench.Workbench, host *supply.Host, s settings) []workben
 	return all
 }
 
-// scripts loads the extension in Lua, and has commands to do so again and to unload it.
-func scripts(w *workbench.Workbench, host *supply.Host, s settings) workbench.Extension {
+// scripts loads the extension in Lua, and has commands to do so again and to unload it. It
+// closes the window once quit ends.
+func scripts(quit context.Context, w *workbench.Workbench, host *supply.Host, s settings) workbench.Extension {
 	var instances []noteslua.Instance
 	for _, name := range []string{work, home, shared} {
 		instances = append(instances, noteslua.Instance{Name: name, Notes: supply.Of(host, name)})
@@ -99,6 +105,13 @@ func scripts(w *workbench.Workbench, host *supply.Host, s settings) workbench.Ex
 		l.Command(workbench.Command{Name: "Load links to notes", Run: load})
 		l.Command(workbench.Command{Name: "Unload links to notes", Run: func() { w.Unload(noteslua.Name) }})
 		l.Update(load) // once the window is there
+		l.Go(func(ctx context.Context) {
+			select {
+			case <-quit.Done():
+				l.Update(gowaku.Quit) // which waits for the window
+			case <-ctx.Done():
+			}
+		})
 		return nil
 	}}
 }
@@ -159,19 +172,77 @@ func printPlan(rows []supply.Row) error {
 	return errors.Join(p.Err(), o.Close(context.Background()))
 }
 
-// run shows the window until it is closed.
+// run shows the window until it is closed, by the user or by an interrupt or SIGTERM.
 func run(ctx context.Context, s settings) (err error) {
+	// The signal closes the window. It does not reach what still saves then.
+	quit, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	context.AfterFunc(quit, stop) // so that a second signal ends the process at once
 	host, err := supply.Start(ctx, "demo", slog.NewTextHandler(os.Stderr, nil), s.table()...)
 	if err != nil {
 		return err
 	}
 	defer func() { err = errors.Join(err, host.Close(ctx)) }()
 	w := workbench.New(ctx, welcome{})
-	defer w.Close()
-	for _, ext := range extensions(w, host, s) {
+	c := &closer{w: w, after: func() <-chan time.Time { return time.After(patience) }, stderr: os.Stderr}
+	defer func() { // also if the window never opened, and before the suppliers stop
+		c.close()
+		err = errors.Join(err, c.err)
+	}()
+	for _, ext := range extensions(quit, w, host, s) {
 		_ = w.Load(ext) // its panel shows the error
 	}
-	return gowaku.Run(gowaku.App{Title: "Workbench demo", Width: 1200, Height: 760, MinSize: workbench.MinSize, Home: w.Window()})
+	return gowaku.Run(c.app())
+}
+
+// patience is how long closing may take before the demo says that it is not done.
+const patience = 10 * time.Second
+
+var errOverrun = errors.New("closing took more than ten seconds")
+
+// closer closes the workbench once, and says so if that takes longer than it should.
+type closer struct {
+	w      *workbench.Workbench
+	after  func() <-chan time.Time // fires once closing has taken too long
+	stderr io.Writer
+	closed bool
+	err    error // of the closing
+}
+
+// app is the window of the demo. Closing it closes the workbench while the window's
+// goroutine is still there.
+func (c *closer) app() gowaku.App {
+	return gowaku.App{Title: "Workbench demo", Width: 1200, Height: 760, MinSize: workbench.MinSize, Home: c.w.Window(), OnClose: c.close}
+}
+
+// close saves what is unsaved and waits for all that still runs, however long that takes.
+func (c *closer) close() {
+	if c.closed {
+		return
+	}
+	c.closed = true
+	over, finished, late := c.after(), make(chan struct{}), false
+	var watcher sync.WaitGroup
+	watcher.Go(func() {
+		defer func() {
+			if v := recover(); v != nil {
+				slog.Error("Reporting a slow shutdown failed", "panic", v)
+			}
+		}()
+		select {
+		case <-over:
+			late = true
+			fmt.Fprintln(c.stderr, "shutdown incomplete")
+		case <-finished:
+		}
+	})
+	c.w.Close()
+	c.err = workbench.Drain(context.Background(), c.w)
+	close(finished)
+	watcher.Wait()
+	if late {
+		c.err = errors.Join(c.err, errOverrun)
+	}
 }
 
 type welcome struct{ gowaku.StatelessBase }
