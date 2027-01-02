@@ -15,8 +15,11 @@ import (
 // Setting is a value the user can change in the settings panel.
 type Setting[T bool | string | float64] struct {
 	workbench *Workbench
-	key       string
+	key       settingID
 }
+
+// settingID names the value of a setting, which outlives its loading.
+type settingID struct{ extension, title string }
 
 type settingRow struct {
 	title  string
@@ -31,7 +34,7 @@ func Declare[T bool | string | float64](l *Load, title string, value T) *Setting
 			l.invalid = fmt.Errorf("two settings are called %q", title)
 		}
 	}
-	s := &Setting[T]{workbench: l.workbench, key: l.name + "/" + title}
+	s := &Setting[T]{workbench: l.workbench, key: settingID{extension: l.name, title: title}}
 	if _, ok := s.workbench.values[s.key].(T); !ok {
 		s.workbench.values[s.key] = value
 	}

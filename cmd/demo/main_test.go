@@ -1,13 +1,21 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/internetisalie/workbench"
@@ -44,7 +52,7 @@ func window(t *testing.T, s settings, options gowakutest.Options) (*supply.Host,
 	host := start(t, s.table()...)
 	w := workbench.New(t.Context(), welcome{})
 	t.Cleanup(w.Close)
-	for _, ext := range extensions(w, host, s) {
+	for _, ext := range extensions(context.Background(), w, host, s) {
 		if err := w.Load(ext); err != nil {
 			t.Fatal(err)
 		}
@@ -133,9 +141,50 @@ func TestLostAnswerInTheWindow(t *testing.T) {
 	wait(tt, "It is not known whether", true) // nobody asked again
 	tt.Tap("Ask again")
 	wait(tt, "waiting for an answer", false)
+	tt.Tap("Dismiss") // of the accepted row, which the opening that asked did not show
 	wait(tt, "Dismiss", false)
 	if n := notestest.Count(list(t, server, "Server"), "second"); n != 1 {
 		t.Fatalf("stored %d times", n)
+	}
+}
+
+// Saved stays below the field until the text changes, here or by another writer.
+func TestSavedStaysInTheWindow(t *testing.T) {
+	server := start(t, supply.InFile("Server", filepath.Join(t.TempDir(), "notes"), ""))
+	served := httptest.NewServer(supply.Handler(supply.Of(server, "Server")))
+	t.Cleanup(func() { served.CloseClientConnections(); served.Close() })
+	s := files(t)
+	s.shared = served.URL
+	host, tt := window(t, s, gowakutest.Options{})
+	for instance, store := range map[string]notes.Notes{work: supply.Of(host, work), shared: supply.Of(server, "Server")} {
+		t.Run(instance, func(t *testing.T) {
+			write := func(number, id, text string) {
+				t.Helper()
+				if r := store.Write(t.Context(), notes.Request{Number: number, ID: id, Text: text}); r.Outcome != notes.Accepted {
+					t.Fatalf("%+v", r)
+				}
+			}
+			write("1", "", "one")
+			tt.Tap(instance)
+			wait(tt, "NOTE-1 one", true)
+			tt.Tap("NOTE-1 one")
+			tt.Tap("Text of NOTE-1")
+			tt.Key(input.KeyEnd, input.ModControl)
+			tt.Type("!")
+			wait(tt, "NOTE-1 one!", true)
+			write("2", "", "two")
+			wait(tt, "NOTE-2 two", true)
+			wait(tt, "Saving…", false)
+			if _, ok := tt.Find("Saved"); !ok {
+				t.Fatalf("the saved note does not say so after a later list\n%s", tt.Dump())
+			}
+			write("3", "NOTE-1", "theirs")
+			wait(tt, "NOTE-1 theirs", true)
+			if _, ok := tt.Find("Saved"); ok {
+				t.Fatal("the text of another writer is called saved")
+			}
+			tt.Tap("Close " + instance)
+		})
 	}
 }
 
@@ -280,6 +329,25 @@ func TestLinksInTheWindow(t *testing.T) {
 	tap(work)
 	wait(tt, "Text of NOTE-1", true)
 	wait(tt, "NOTE-1 first in Work", true)
+	// Home's own note, also after the links were unloaded and loaded again.
+	chooseHome := func() {
+		tap("NOTE-1")
+		tap(home)
+		wait(tt, "NOTE-1 first in Home", true)
+		tt.Tap("Close " + home)
+	}
+	chooseHome()
+	command("Unload links to notes")
+	wait(tt, noteslua.Name, false)
+	command("Load links to notes")
+	tt.WaitUntil(func() bool {
+		n, ok := tt.FindRole(semantics.RoleButton, noteslua.Name)
+		return ok && n.Value == "2"
+	}, 20*time.Second)
+	tt.Tap(noteslua.Name)
+	chooseHome()
+	tap("NOTE-1")
+	tap(work)
 	tt.Tap("Close Work")
 	if err := host.Stop(t.Context(), work); err != nil {
 		t.Fatal(err)
@@ -333,4 +401,189 @@ func TestPicture(t *testing.T) {
 	wait(tt, "NOTE-1 is in:", true)
 	tt.Unhover()
 	tt.SaveScreenshot(picturePath(t))
+}
+
+// gate holds each write to the server until the test lets it through, or ends it.
+type gate struct {
+	next    http.Handler
+	asked   chan string // the text of each write
+	through chan bool
+}
+
+func (g *gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		g.next.ServeHTTP(w, r)
+		return
+	}
+	body, err := io.ReadAll(r.Body)
+	var request notes.Request
+	if err != nil || json.Unmarshal(body, &request) != nil {
+		panic(http.ErrAbortHandler)
+	}
+	g.asked <- request.Text
+	if !<-g.through {
+		panic(http.ErrAbortHandler)
+	}
+	r.Body = io.NopCloser(bytes.NewReader(body))
+	g.next.ServeHTTP(w, r)
+}
+
+// release answers each write with what through says until closed is closed, and returns
+// what was asked.
+func (g *gate) release(closed <-chan struct{}, through func(text string) bool) (asked []string) {
+	for {
+		select {
+		case text := <-g.asked:
+			asked = append(asked, text)
+			g.through <- through(text)
+		case <-closed:
+			return asked
+		}
+	}
+}
+
+// told is what was written to it, one write at a time.
+type told chan string
+
+func (w told) Write(p []byte) (int, error) {
+	w <- string(p)
+	return len(p), nil
+}
+
+// closing is the demo with unsaved texts: the save of oneA is held, oneAB and twoX wait.
+type closing struct {
+	server, host *supply.Host
+	gate         *gate
+	c            *closer
+	cut          chan time.Time
+	said         told
+}
+
+func unsaved(t *testing.T) *closing {
+	t.Helper()
+	d := &closing{cut: make(chan time.Time, 1), said: make(told, 4)}
+	d.server = start(t, supply.InFile("Server", filepath.Join(t.TempDir(), "notes"), ""))
+	for i, text := range []string{"one", "two"} {
+		supply.Of(d.server, "Server").Write(t.Context(), notes.Request{Number: fmt.Sprint(i), Text: text})
+	}
+	d.gate = &gate{next: supply.Handler(supply.Of(d.server, "Server")), asked: make(chan string, 8), through: make(chan bool)}
+	served := httptest.NewServer(d.gate)
+	t.Cleanup(served.Close)
+	s := files(t)
+	s.shared = served.URL
+	d.host = start(t, s.table()...)
+	supply.Of(d.host, work).Write(t.Context(), notes.Request{Number: "1", Text: "mine"})
+	w := workbench.New(t.Context(), welcome{})
+	t.Cleanup(w.Close)
+	for _, ext := range extensions(context.Background(), w, d.host, s) {
+		if err := w.Load(ext); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.c = &closer{w: w, after: func() <-chan time.Time { return d.cut }, stderr: d.said}
+	d.edit(t)
+	return d
+}
+
+// edit changes a note of Work, and two of Shared while the first save of those is held.
+func (d *closing) edit(t *testing.T) {
+	t.Helper()
+	tt := gowakutest.New(t, d.c.app().Home, gowakutest.Options{Width: 1200, Height: 760, Fonts: [][]byte{goregular.TTF}})
+	edit := func(row, id, text string) {
+		wait(tt, row, true)
+		tt.Tap(row)
+		tt.Tap("Text of " + id)
+		tt.Key(input.KeyEnd, input.ModControl)
+		tt.Type(text)
+	}
+	tt.Tap(work)
+	edit("NOTE-1 mine", "NOTE-1", "!")
+	wait(tt, "NOTE-1 mine!", true)
+	tt.Tap("Close Work")
+	tt.Tap(shared)
+	edit("NOTE-1 one", "NOTE-1", "A")
+	tt.WaitUntil(func() bool { return len(d.gate.asked) == 1 }, 0)
+	tt.Type("B")
+	edit("NOTE-2 two", "NOTE-2", "X")
+	tt.Tap("Close " + shared)
+}
+
+// close closes the window, and returns what Shared was asked to write meanwhile.
+func (d *closing) close(through func(text string) bool) (asked []string) {
+	closed := make(chan struct{})
+	var releasing sync.WaitGroup
+	releasing.Go(func() { asked = d.gate.release(closed, through) })
+	d.c.app().OnClose()
+	close(closed)
+	releasing.Wait()
+	return asked
+}
+
+// The closing of the window does not return while a worker runs, so the suppliers outlive it.
+func TestClosingTheWindowWaitsForWorkers(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release, closed := make(chan struct{}), make(chan struct{})
+		w := workbench.New(t.Context(), welcome{})
+		err := w.Load(workbench.Extension{Name: "Slow", Start: func(l *workbench.Load) error {
+			l.Go(func(ctx context.Context) { <-ctx.Done(); <-release })
+			return nil
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := &closer{w: w, after: func() <-chan time.Time { return make(chan time.Time) }, stderr: io.Discard}
+		var closing sync.WaitGroup
+		closing.Go(func() { c.app().OnClose(); close(closed) })
+		synctest.Wait()
+		select {
+		case <-closed:
+			t.Error("the window closed while a worker runs")
+		default:
+		}
+		close(release)
+		closing.Wait()
+	})
+}
+
+// Closing the window sends each waiting text once, before the suppliers stop.
+func TestClosingTheWindowSavesWhatIsUnsaved(t *testing.T) {
+	texts := func(t *testing.T, host *supply.Host, instance string) (all []string) {
+		for _, note := range list(t, host, instance).Notes {
+			all = append(all, note.Text)
+		}
+		return all
+	}
+	for name, c := range map[string]struct {
+		lost, slow bool
+		stored     []string
+	}{
+		"saved":             {false, false, []string{"oneAB", "twoX"}},
+		"the last one lost": {true, false, []string{"oneAB", "two"}},
+		"past ten seconds":  {false, true, []string{"oneAB", "twoX"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := unsaved(t)
+			asked := d.close(func(text string) bool {
+				if c.slow && text == "oneA" {
+					d.cut <- time.Now()
+					if said := <-d.said; said != "shutdown incomplete\n" {
+						t.Errorf("said %q", said)
+					}
+				}
+				return !c.lost || text != "twoX"
+			})
+			if want := []string{"oneA", "oneAB", "twoX"}; !slices.Equal(asked, want) {
+				t.Fatalf("asked %q, want %q", asked, want)
+			}
+			if got := texts(t, d.server, "Server"); !slices.Equal(got, c.stored) {
+				t.Fatalf("Shared has %q, want %q", got, c.stored)
+			}
+			if got := texts(t, d.host, work); !slices.Equal(got, []string{"mine!"}) {
+				t.Fatalf("Work has %q", got)
+			}
+			if errors.Is(d.c.err, errOverrun) != c.slow || !c.slow && d.c.err != nil || len(d.said) != 0 {
+				t.Fatalf("closing returned %v, said %d more", d.c.err, len(d.said))
+			}
+		})
+	}
 }

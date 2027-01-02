@@ -1,6 +1,6 @@
 # Step 1: results
 
-**Yes, for the demo.** It runs on Glimmer v0.48.0. The workbench knows nothing about notes. Three panels in Go and one extension in Lua bring everything the demo does, through four extension points. None of the conditions for stopping was met. Counting non-test Go, the workbench has 1,663 lines and the small host in `demo/notes/supply/host.go` has 139, together **1,802**. Up to about 3,200 was agreed for the corrections from the review.
+**Yes, for the demo.** It runs on Glimmer v0.48.0. The workbench knows nothing about notes. Three panels in Go and one extension in Lua bring everything the demo does, through four extension points. None of the conditions for stopping was met. Measured at the end of step 1, counting non-test Go, the workbench had 1,663 lines and the small host in `demo/notes/supply/host.go` had 139, together **1,802**. Up to about 3,200 was agreed for the corrections from the review.
 
 The first review found four things to correct, and the demo was tried in a real window on a Mac. The second review passed the corrections and named some small points. All of that is in this version. Nobody has looked at it in a real window yet.
 
@@ -41,14 +41,20 @@ An extension has a name and a `Start` function that registers everything. It can
 | Link | `l.Link(Link{Pattern, Targets})` | `workbench.link{pattern, targets}` |
 | Setting | `Declare(l, title, default)`, then `Value` | `workbench.setting(title, default)`, which returns a function |
 
-- **Effects** go through `panel.Button` or `panel.Submit` with a `Request`. The workbench checks the target, does it once and shows the outcome.
+- **Effects** go through `panel.Button` or `panel.Submit` with a `Request`. The workbench checks the target, does it once and shows the outcome. While a request for a target waits for its answer, the panel takes no other one for it.
+- **Outcomes are kept.** An accepted one leaves by itself only if the opening of the panel that asked is still shown. Every other outcome stays until the user presses Dismiss, also when the panel was closed in the meantime. `Request.State` hears each change, whether the panel is open or not; `Request.Then` only while the view that asked is there.
+- **A button drawn for old input does nothing.** Set `Request.Revision` to a number that changes whenever that input does.
+- **Saving by itself.** `panel.SubmitAlways` sends while the panel is closed. An extension that holds unsent work registers `workbench.BeforeClose(l, waits)`, sends it from there and returns true while it still waits for an answer. The Notes panel does this for edited texts: one note is sent at a time, the newest text next, and only the user asks again after a lost answer.
+- **Closing the window.** The product calls `Close` and then `workbench.Drain`, in `gowaku.App.OnClose`. `Close` waits for what `BeforeClose` asks for, and `Drain` for every request and every `l.Go` worker, which have to return once their context ends or after a time of their own. A demo that takes more than ten seconds over this says `shutdown incomplete`, goes on waiting and exits with an error.
+- **Releases.** `workbench.OnEnd(l, release)` runs `release` once, when the loading fails, is unloaded or closes. `Drain` returns their errors.
+- **A failure ends the loading.** A panic or a script error takes away the commands, links and counts, and cancels the context. The panels show what failed until the extension is unloaded.
 - **Text with links** is `l.Prose(owner, text)`, or a row `{owner, text}` that a Lua panel returns. The owner is the extension the text belongs to. A link then leads only there. Without an owner, several places are offered as choices.
 - **A target** is an extension, a panel and a record. The workbench ties it to the loading of that extension, which stands for the instance and its generation.
 - **Slow work** goes into `l.Go`, and its results come back with `l.Update`. In Lua, the product supplies modules that answer at once, and `workbench.changed` hears when they have news.
 
 `demo/notes/noteslua/links.lua` is a complete example in about 65 lines.
 
-A script meets fixed limits. Each call into it may use at most 5,000,000 CPU units and 64 MiB of memory. It has no files, network or processes. A panel build returns at most 1,000 rows, with at most 262,144 bytes of text in one field and in all rows together; a text field such as a panel title, command name, link pattern or row text fails with an error above 262,144 bytes, and a setting title and its text default together hold at most 262,144 bytes. An error message is kept to 1,024 bytes. Going over a limit fails the script with an error, and the rest of the window stays usable.
+A script meets fixed limits. Each call into it may use at most 5,000,000 CPU units, 64 MiB of memory and one second. It has the basic functions without `dofile`, `loadfile` and `collectgarbage`, and the libraries `string`, `table`, `math` and `utf8`. It has no files, network or processes. A script that fails is not run again before it is loaded anew. A panel build returns at most 1,000 rows, with at most 262,144 bytes of text in one field and in all rows together; a text field such as a panel title, command name, link pattern or row text fails with an error above 262,144 bytes, and a setting title and its text default together hold at most 262,144 bytes. An error message is kept to 1,024 bytes. Going over a limit fails the script with an error, and the rest of the window stays usable.
 
 ## What is missing in the toolkit
 
@@ -60,7 +66,7 @@ A script meets fixed limits. Each call into it may use at most 5,000,000 CPU uni
 6. Keyboard focus can leave the view: a scrolling view does not follow it. Tab can move to a button below the edge, and the view stays where it is.
 7. A plain scrolling view cannot be scrolled with the keyboard. The wheel and the scroll bar move it, so a long text in a panel cannot be read past its edge without a pointer.
 
-In the Lua runtime, the standard libraries can be loaded together only along with `require`. The workbench loads them one by one instead. A runtime that is no longer used is never freed by itself, so the workbench removes its finalizer.
+In the Lua runtime, the standard libraries can be loaded together only along with `require`. A runtime that is no longer used is never freed by itself, so the workbench removes its finalizer.
 
 ## Before step 2
 

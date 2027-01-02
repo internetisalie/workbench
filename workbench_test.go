@@ -3,6 +3,7 @@ package workbench_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/bankai-tensei/gowaku"
 	"github.com/bankai-tensei/gowaku/core"
+	"github.com/bankai-tensei/gowaku/geom"
 	"github.com/bankai-tensei/gowaku/gowakutest"
 	"github.com/bankai-tensei/gowaku/icons"
 	"github.com/bankai-tensei/gowaku/input"
@@ -66,6 +68,7 @@ type records struct {
 	target atomic.Value
 	do     func(ctx context.Context, number string) workbench.Result // instead of accepting
 	then   func(workbench.Result)
+	state  func(workbench.Result)
 }
 
 func (r *records) extension(name string, side workbench.Side) workbench.Extension {
@@ -82,7 +85,7 @@ func (r *records) extension(name string, side workbench.Side) workbench.Extensio
 }
 
 func (r *records) request(record string) workbench.Request {
-	return workbench.Request{Title: "Write " + record, Record: record, Then: r.then,
+	return workbench.Request{Title: "Write " + record, Record: record, Then: r.then, State: r.state,
 		Do: func(ctx context.Context, number string) workbench.Result {
 			r.writes.Add(1)
 			r.target.Store(record)
@@ -146,33 +149,59 @@ func TestRequestForWhatIsNotShownIsRefused(t *testing.T) {
 	}
 }
 
-// Proof 4, for any request.
+// An acceptance that the opening which asked did not show stays until it is dismissed,
+// over later submissions and reopenings, and the view does not hear of it.
 func TestAnswerAfterThePanelWasClosed(t *testing.T) {
+	for _, reopened := range []bool{false, true} {
+		name := "answered while closed"
+		if reopened {
+			name = "answered after reopening"
+		}
+		t.Run(name, func(t *testing.T) { answerNotShown(t, reopened) })
+	}
+}
+
+func answerNotShown(t *testing.T, reopened bool) {
 	answer := make(chan workbench.Result)
+	var heard []workbench.Outcome
+	thens := 0
 	r := &records{do: func(context.Context, string) workbench.Result { return <-answer }}
-	r.then = func(workbench.Result) { r.panel.Open("the new record") }
+	r.then = func(workbench.Result) { thens++ }
+	r.state = func(result workbench.Result) { heard = append(heard, result.Outcome) }
 	_, tt := open(t, r.extension("Files", workbench.Left))
 	r.panel.Open("A")
 	tt.Settle()
+	settled := func(outcomes int) { tt.WaitUntil(func() bool { return len(heard) == outcomes }, 0) }
 	tt.Tap("Write")
-	sees(t, tt, "waiting for an answer", true)
-	tt.Tap("Write") // still waiting, so the button is disabled
 	tt.Tap("Close Files")
-	answer <- workbench.Result{Outcome: workbench.Accepted}
-	for range 20 { // long enough for the answer to come in
-		time.Sleep(5 * time.Millisecond)
-		tt.Pump()
+	if reopened {
+		tt.Tap("Files")
+		sees(t, tt, "waiting for an answer", true)
 	}
-	sees(t, tt, "Close Files", false)
-	tt.Tap("Files")
-	tt.WaitUntil(func() bool { _, ok := tt.Find("accepted"); return ok }, 0)
-	sees(t, tt, "Dismiss", false)
-	tt.Tap("Close Files")
-	tt.Tap("Files")
+	answer <- workbench.Result{Outcome: workbench.Accepted}
+	settled(2)
+	if !reopened {
+		sees(t, tt, "Close Files", false)
+		tt.Tap("Files")
+	}
+	for range 2 {
+		tt.Tap("Close Files")
+		tt.Tap("Files")
+		sees(t, tt, "accepted", true)
+	}
+	r.panel.Submit(r.request("stale"))
+	tt.Tap("Write")
+	answer <- workbench.Result{Outcome: workbench.Accepted}
+	settled(5)
+	if n := count(tt, "accepted"); n != 1 {
+		t.Fatalf("%d accepted rows\n%s", n, tt.Dump())
+	}
+	tt.TapAt(tt.FindAll("Dismiss")[0].Rect.Center())
 	sees(t, tt, "accepted", false)
-	sees(t, tt, "Files shows A", true)
-	if n := r.writes.Load(); n != 1 {
-		t.Fatalf("%d writes, want 1", n)
+	sees(t, tt, "refused: stale is no longer shown", true)
+	want := []workbench.Outcome{workbench.Waiting, workbench.Accepted, workbench.Refused, workbench.Waiting, workbench.Accepted}
+	if !slices.Equal(heard, want) || thens != 1 || r.writes.Load() != 2 {
+		t.Fatalf("heard %v, %d views told, %d writes", heard, thens, r.writes.Load())
 	}
 }
 
@@ -439,6 +468,57 @@ func TestAskingAgainTwiceIsOnce(t *testing.T) {
 	sees(t, tt, "It is not known whether this was done.", true)
 }
 
+// A press of Dismiss that follows one of Ask again leaves the row, which waits again.
+func TestDismissAfterAskingAgainDoesNothing(t *testing.T) {
+	var heard []workbench.Outcome
+	e, tt := newEditor(t, func(e *editor, _ string) gowaku.Widget {
+		return e.panel.Button("Save", control.ButtonNormal, workbench.Request{Title: "Save A", Target: "A", Do: e.does("save"),
+			State: func(r workbench.Result) { heard = append(heard, r.Outcome) }})
+	})
+	tt.Tap("Save")
+	e.answers <- workbench.Result{Outcome: workbench.Unknown}
+	tt.WaitUntil(func() bool { _, ok := tt.Find("Ask again"); return ok }, 0)
+	again, _ := tt.Find("Ask again")
+	dismiss, _ := tt.Find("Dismiss")
+	for _, at := range []geom.Offset{again.Rect.Center(), dismiss.Rect.Center()} { // with no frame between
+		for _, kind := range []core.PointerKind{core.PointerDown, core.PointerUp} {
+			tt.Tree().DispatchPointer(core.PointerEvent{Kind: kind, Pos: at, Button: input.ButtonPrimary})
+		}
+	}
+	tt.Settle()
+	sees(t, tt, "waiting for an answer", true)
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	answered(t, tt)
+	want := []workbench.Outcome{workbench.Waiting, workbench.Unknown, workbench.Waiting, workbench.Accepted}
+	if !slices.Equal(heard, want) {
+		t.Fatalf("heard %q, want %q", heard, want)
+	}
+}
+
+// A press of Ask again that follows one of Dismiss does not send the request, which is gone.
+func TestAskingAgainAfterDismissDoesNothing(t *testing.T) {
+	var heard []workbench.Outcome
+	e, tt := newEditor(t, func(e *editor, _ string) gowaku.Widget {
+		return e.panel.Button("Save", control.ButtonNormal, workbench.Request{Title: "Save A", Target: "A", Do: e.does("save"),
+			State: func(r workbench.Result) { heard = append(heard, r.Outcome) }})
+	})
+	tt.Tap("Save")
+	e.answers <- workbench.Result{Outcome: workbench.Unknown}
+	tt.WaitUntil(func() bool { _, ok := tt.Find("Ask again"); return ok }, 0)
+	again, _ := tt.Find("Ask again")
+	dismiss, _ := tt.Find("Dismiss")
+	for _, at := range []geom.Offset{dismiss.Rect.Center(), again.Rect.Center()} { // with no frame between
+		for _, kind := range []core.PointerKind{core.PointerDown, core.PointerUp} {
+			tt.Tree().DispatchPointer(core.PointerEvent{Kind: kind, Pos: at, Button: input.ButtonPrimary})
+		}
+	}
+	tt.Settle()
+	want := []workbench.Outcome{workbench.Waiting, workbench.Unknown, ""}
+	if !slices.Equal(heard, want) {
+		t.Fatalf("heard %q, want %q", heard, want)
+	}
+}
+
 // The view hears only of what it asked for itself, at the record it still shows.
 func TestThenIsForTheViewThatAsked(t *testing.T) {
 	var heard int
@@ -464,6 +544,8 @@ func TestThenIsForTheViewThatAsked(t *testing.T) {
 	tt.WaitUntil(func() bool { _, ok := tt.Find("Ask again"); return ok }, 0)
 	tt.Tap("Ask again")
 	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	tt.WaitUntil(func() bool { _, ok := tt.Find("accepted"); return ok }, 0)
+	tt.Tap("Dismiss") // no opening that asked has shown it
 	answered(t, tt)
 	if heard != 0 {
 		t.Fatal("a new view heard of what the old one asked for")
@@ -507,10 +589,19 @@ func TestFailingExtensionIsContained(t *testing.T) {
 	if err := w.Load(workbench.Extension{Name: "Panic", Start: func(*workbench.Load) error { panic("no luck") }}); err == nil {
 		t.Fatal("Load hides the panic")
 	}
-	var later *workbench.Load
+	var later, below *workbench.Load
+	var ran int
+	cancelled := make(chan struct{})
 	for _, ext := range []workbench.Extension{
 		{Name: "Drawing", Start: func(l *workbench.Load) error {
 			panel(l, "Drawing", func(string) gowaku.Widget { panic("no pencil") })
+			return nil
+		}},
+		{Name: "Below", Start: func(l *workbench.Load) error {
+			below = l
+			panel(l, "Below", func(string) gowaku.Widget { return broken{} })
+			l.Command(workbench.Command{Name: "Gone with it", Shortcut: interact.Shortcut{Key: input.KeyF2}, Run: func() { ran++ }})
+			l.Go(func(ctx context.Context) { <-ctx.Done(); close(cancelled) })
 			return nil
 		}},
 		{Name: "Updating", Start: func(l *workbench.Load) error { later = l; panel(l, "Updating", fine); return nil }},
@@ -534,17 +625,33 @@ func TestFailingExtensionIsContained(t *testing.T) {
 	tt.Key(input.KeyF1, 0)
 
 	for title, reason := range map[string]string{
-		"Error": "no disk", "Panic": "no luck", "Drawing": "no pencil", "Updating": "no news", "Commanding": "no command", "Working": "no work",
+		"Error": "no disk", "Panic": "no luck", "Drawing": "no pencil", "Below": "no paper",
+		"Updating": "no news", "Commanding": "no command", "Working": "no work",
 	} {
 		tt.Tap(title)
 		tt.WaitUntil(func() bool { return containing(tt, reason) }, 0)
 		sees(t, tt, title+" has failed.", true)
 	}
 	sees(t, tt, "home", true)
+	select {
+	case <-cancelled:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the work of a failed drawing goes on")
+	}
+	below.Update(func() { ran++ })
+	tt.Key(input.KeyF2, 0)
+	if ran != 0 {
+		t.Fatalf("a failed drawing is called %d times", ran)
+	}
 	tt.Tap("Files")
 	tt.Tap("Write")
 	answered(t, tt)
 }
+
+// broken is a widget whose drawing panics, below the one that the extension returns.
+type broken struct{ gowaku.StatelessBase }
+
+func (broken) Build(gowaku.BuildContext) gowaku.Widget { panic("no paper") }
 
 func TestUnloadTakesEverythingAway(t *testing.T) {
 	kept := new(records)
@@ -751,5 +858,248 @@ func TestAnotherRecordStartsAtItsTop(t *testing.T) {
 	}
 	if y := top("B"); y != start {
 		t.Errorf("B starts at %v, want %v", y, start)
+	}
+}
+
+// A press of a button whose input changed since it was drawn does nothing, whether or not
+// it was drawn again in the meantime, and for a key as for the pointer.
+func TestRevisionReplacedDuringPress(t *testing.T) {
+	var revision uint64
+	e, tt := newEditor(t, func(e *editor, _ string) gowaku.Widget {
+		return e.panel.Button("Add", control.ButtonNormal, workbench.Request{
+			Title: "Add", Target: "new", Do: e.does("add"), Revision: func() uint64 { return revision },
+		})
+	})
+	for _, drawnAgain := range []bool{false, true} {
+		tt.Press("Add")
+		revision++
+		if drawnAgain {
+			e.panel.Open("")
+			tt.Pump()
+		}
+		tt.Release()
+		e.panel.Open("")
+		tt.Settle()
+	}
+	for range 10 {
+		if n, _ := tt.Find("Add"); n.State&semantics.Focused != 0 {
+			break
+		}
+		tt.Key(input.KeyTab, 0)
+	}
+	for _, key := range []input.KeyCode{input.KeySpace, input.KeyEnter} {
+		revision += 2 // changed and changed back
+		tt.Key(key, 0)
+		e.panel.Open("")
+		tt.Settle()
+	}
+	sees(t, tt, "Requests", false)
+	e.did(t)
+	tt.Tap("Add")
+	e.answers <- workbench.Result{Outcome: workbench.Accepted}
+	answered(t, tt)
+	e.did(t, "add")
+}
+
+// Extensions and panels whose names join to the same text keep their rows and settings apart.
+func TestNamesThatJoinAlikeStayApart(t *testing.T) {
+	panels := map[string]*workbench.Panel{}
+	settings := map[string]*workbench.Setting[bool]{}
+	extension := func(name, panel, title, shown string) workbench.Extension {
+		return workbench.Extension{Name: name, Start: func(l *workbench.Load) error {
+			settings[shown] = workbench.Declare(l, title, false)
+			panels[shown] = l.Panel(workbench.PanelOptions{ID: panel, Title: shown, Icon: icons.File(),
+				Build: func(string) gowaku.Widget { return basic.Text{Content: "body of " + shown} }})
+			return nil
+		}}
+	}
+	first, second := extension("a/b", "c", "c", "First"), extension("a", "b/c", "b/c", "Second")
+	w, tt := open(t, first, second)
+	tt.Tap("Settings")
+	tt.Tap("c")
+	panels["First"].Open("")
+	panels["First"].Submit(workbench.Request{Title: "Ask first", Do: func(context.Context, string) workbench.Result {
+		return workbench.Result{Outcome: workbench.Refused, Reason: "no"}
+	}})
+	tt.WaitUntil(func() bool { _, ok := tt.Find("refused: no"); return ok }, 0)
+	w.Unload("a/b")
+	w.Unload("a")
+	for _, ext := range []workbench.Extension{first, second} {
+		if err := w.Load(ext); err != nil {
+			t.Fatal(err)
+		}
+	}
+	panels["Second"].Open("")
+	tt.Settle()
+	sees(t, tt, "body of Second", true)
+	sees(t, tt, "Ask first", false)
+	panels["First"].Open("")
+	tt.Settle()
+	sees(t, tt, "Ask first", true)
+	sees(t, tt, "refused: no", true)
+	if !settings["First"].Value() || settings["Second"].Value() {
+		t.Fatalf("first is %v, second %v", settings["First"].Value(), settings["Second"].Value())
+	}
+}
+
+// heldWork is a loading with a request and a Load.Go worker that wait to be let go.
+type heldWork struct {
+	load             *workbench.Load
+	panel            *workbench.Panel
+	cancelled        chan struct{}
+	release          chan struct{}
+	started, stopped atomic.Int32
+}
+
+func hold(t *testing.T) (*workbench.Workbench, *heldWork) {
+	t.Helper()
+	h := &heldWork{cancelled: make(chan struct{}, 2), release: make(chan struct{})}
+	w := workbench.New(t.Context(), basic.Text{Content: "home"})
+	err := w.Load(workbench.Extension{Name: "Held", Start: func(l *workbench.Load) error {
+		h.load = l
+		h.panel = l.Panel(workbench.PanelOptions{ID: "main", Title: "Held", Icon: icons.File(),
+			Build: func(string) gowaku.Widget { return nil }})
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.panel.Open("")
+	return w, h
+}
+
+func (h *heldWork) work(ctx context.Context) {
+	h.started.Add(1)
+	<-ctx.Done()
+	h.cancelled <- struct{}{}
+	<-h.release
+	h.stopped.Add(1)
+}
+
+func (h *heldWork) submit() {
+	h.panel.Submit(workbench.Request{Title: "Hold", Do: func(ctx context.Context, _ string) workbench.Result {
+		h.work(ctx)
+		return workbench.Result{Outcome: workbench.Unknown}
+	}})
+}
+
+// A request or a worker is either counted and joined, or does not start.
+func TestCloseJoinsWhatStartedAndStartsNothingElse(t *testing.T) {
+	over, cancel := context.WithCancel(t.Context())
+	cancel()
+	t.Run("started before the close", func(t *testing.T) {
+		w, h := hold(t)
+		h.load.Go(h.work)
+		h.submit()
+		w.Close()
+		for range 2 {
+			<-h.cancelled
+		}
+		if err := workbench.Drain(over, w); !errors.Is(err, context.Canceled) {
+			t.Fatalf("drained while two still run: %v", err)
+		}
+		close(h.release)
+		if err := workbench.Drain(t.Context(), w); err != nil || h.stopped.Load() != 2 {
+			t.Fatalf("%d returned, %v", h.stopped.Load(), err)
+		}
+	})
+	t.Run("asked after the close", func(t *testing.T) {
+		w, h := hold(t)
+		w.Close()
+		h.load.Go(h.work)
+		h.submit()
+		if err := workbench.Drain(t.Context(), w); err != nil || h.started.Load() != 0 {
+			t.Fatalf("%d started, %v", h.started.Load(), err)
+		}
+	})
+	t.Run("at the same time", func(t *testing.T) {
+		w, h := hold(t)
+		close(h.release)
+		var asking sync.WaitGroup
+		asking.Go(func() { h.load.Go(h.work) })
+		w.Close()
+		asking.Wait()
+		if err := workbench.Drain(t.Context(), w); err != nil || h.started.Load() != h.stopped.Load() {
+			t.Fatalf("%d started, %d returned, %v", h.started.Load(), h.stopped.Load(), err)
+		}
+	})
+}
+
+// What a loading owns is released once, whichever way it ends, and Drain says what failed.
+func TestEveryLoadingIsReleasedOnce(t *testing.T) {
+	released := map[string]int{}
+	broken := errors.New("still held")
+	extension := func(name string, start error, release error) workbench.Extension {
+		return workbench.Extension{Name: name, Start: func(l *workbench.Load) error {
+			workbench.OnEnd(l, func() error { released[name]++; return release })
+			return start
+		}}
+	}
+	w := workbench.New(t.Context(), basic.Text{Content: "home"})
+	if w.Load(extension("failing", errors.New("no luck"), nil)) == nil {
+		t.Fatal("Load hides the error")
+	}
+	for _, ext := range []workbench.Extension{extension("unloaded", nil, nil), extension("open", nil, broken)} {
+		if err := w.Load(ext); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.Unload("unloaded")
+	w.Unload("failing")
+	w.Close()
+	w.Close()
+	if err := workbench.Drain(t.Context(), w); !errors.Is(err, broken) {
+		t.Fatalf("Drain returns %v", err)
+	}
+	want := map[string]int{"failing": 1, "unloaded": 1, "open": 1}
+	if !maps.Equal(released, want) {
+		t.Fatalf("released %v, want %v", released, want)
+	}
+}
+
+// Closing runs the window's queue until no loading waits, and refuses new requests.
+func TestCloseWaitsForWhatALoadingStillSends(t *testing.T) {
+	var sent []string
+	w := workbench.New(t.Context(), basic.Text{Content: "home"})
+	var panel *workbench.Panel
+	answers := 0
+	request := func(target string, state func(workbench.Result)) workbench.Request {
+		return workbench.Request{Title: target, Target: target, State: state,
+			Do: func(context.Context, string) workbench.Result { return workbench.Result{Outcome: workbench.Accepted} }}
+	}
+	var next func(workbench.Result)
+	next = func(result workbench.Result) {
+		if result.Outcome == workbench.Accepted {
+			sent = append(sent, "answered")
+			if answers++; answers == 1 {
+				panel.SubmitAlways(request("second", next))
+			}
+		}
+	}
+	err := w.Load(workbench.Extension{Name: "Saving", Start: func(l *workbench.Load) error {
+		panel = l.Panel(workbench.PanelOptions{ID: "main", Title: "Saving", Icon: icons.File(),
+			Build: func(string) gowaku.Widget { return nil }})
+		asked := false
+		workbench.BeforeClose(l, func() bool {
+			if !asked {
+				asked = true
+				panel.Submit(request("refused", func(r workbench.Result) { sent = append(sent, r.Reason) }))
+				panel.SubmitAlways(request("first", next))
+			}
+			return answers < 2
+		})
+		return nil
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	panel.Open("")
+	w.Close()
+	want := []string{"the window is closing", "answered", "answered"}
+	if !slices.Equal(sent, want) {
+		t.Fatalf("%q, want %q", sent, want)
+	}
+	if err := workbench.Drain(t.Context(), w); err != nil {
+		t.Fatal(err)
 	}
 }

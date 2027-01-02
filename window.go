@@ -1,6 +1,8 @@
 package workbench
 
 import (
+	"errors"
+	"log/slog"
 	"strconv"
 	"strings"
 
@@ -173,10 +175,8 @@ func (s *panelFrameState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 			control.Button{Label: "Close " + p.options.Title, Icon: icons.Close(), HideLabel: true, Style: control.ButtonQuiet, OnPress: s.close},
 		}},
 		basic.Expanded{Child: basic.Scroll{Controller: &p.scroll, Child: core.ErrorBoundary{
-			Child: panelBody{panel: p, record: p.record},
-			Fallback: func(cause core.Panic) core.Widget {
-				return failure{name: p.options.Title, reason: cause.String()}
-			},
+			Child:   panelBody{panel: p, record: p.record},
+			OnPanic: p.load.drawFailed,
 		}}},
 	}
 	if requests := w.requests[p.key()]; len(requests) > 0 {
@@ -200,6 +200,12 @@ func (s *panelFrameState) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	}
 }
 
+// drawFailed takes the loading down, like any other failure of its code.
+func (l *Load) drawFailed(cause core.Panic) {
+	slog.Error("An extension panicked", "panic", cause.Value, "stack", string(cause.Stack))
+	l.abandon(errors.New(cause.String()))
+}
+
 // panelBody calls the extension below the error boundary.
 type panelBody struct {
 	gowaku.StatelessBase
@@ -207,7 +213,13 @@ type panelBody struct {
 	record string
 }
 
-func (b panelBody) Build(gowaku.BuildContext) gowaku.Widget { return b.panel.options.Build(b.record) }
+// A loading that has failed in this frame is not called; one that has ended shows why.
+func (b panelBody) Build(gowaku.BuildContext) gowaku.Widget {
+	if l := b.panel.load; l.failing && !l.ended {
+		return basic.SizedBox{}
+	}
+	return b.panel.options.Build(b.record)
+}
 
 type failure struct {
 	gowaku.StatelessBase
@@ -243,7 +255,7 @@ func (v requestView) Build(ctx gowaku.BuildContext) gowaku.Widget {
 	if q.canRepeat() {
 		buttons = append(buttons, control.Button{Label: "Ask again", Hint: q.Title, Size: control.ButtonSmall, OnPress: func() { w.repeat(q) }})
 	}
-	if q.Outcome == Refused || q.Outcome == Unknown {
+	if q.Outcome != Waiting {
 		buttons = append(buttons, control.Button{Label: "Dismiss", Hint: q.Title, Size: control.ButtonSmall, Style: control.ButtonQuiet,
 			OnPress: func() { w.dismiss(q) }})
 	}

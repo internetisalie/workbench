@@ -31,6 +31,7 @@ import (
 	"github.com/bankai-tensei/gowaku/paint"
 	"github.com/bankai-tensei/gowaku/theme"
 	"github.com/bankai-tensei/gowaku/widgets/basic"
+	"github.com/internetisalie/golua/lib"
 	"github.com/internetisalie/golua/lib/base"
 	"github.com/internetisalie/golua/lib/mathlib"
 	"github.com/internetisalie/golua/lib/packagelib"
@@ -59,7 +60,7 @@ type Module map[string]func(question string) []Row
 type Row map[string]string
 
 // Every call into the script may use this much.
-var limits = lua.RuntimeResources{Cpu: 5_000_000, Memory: 64 << 20}
+var limits = lua.RuntimeResources{Cpu: 5_000_000, Memory: 64 << 20, Millis: 1000}
 
 // What a script hands over is drawn, and drawing has no limit of its own.
 const (
@@ -73,27 +74,56 @@ const safe = lua.ComplyCpuSafe | lua.ComplyMemSafe | lua.ComplyTimeSafe | lua.Co
 // New returns the extension. Each loading of it runs the script afresh.
 func New(options Options) workbench.Extension {
 	return workbench.Extension{Name: options.Name, Side: options.Side, Start: func(l *workbench.Load) error {
-		s := &script{load: l, lua: lua.New(os.Stderr)}
-		runtime.SetFinalizer(s.lua, nil) // which would keep all of it in memory for good
-		base.Load(s.lua)
-		for _, library := range []packagelib.Loader{stringlib.LibLoader, tablelib.LibLoader, mathlib.LibLoader, utf8lib.LibLoader} {
-			table, _ := library.Load(s.lua)
-			s.lua.SetEnv(s.lua.GlobalEnv(), library.Name, table)
-		}
-		s.provide(options.Modules)
-		err := s.limited(func(t *lua.Thread) error {
-			chunk, err := s.lua.LoadFromSourceOrCode(options.Name, []byte(options.Source), "t", lua.TableValue(s.lua.GlobalEnv()), true)
-			if err == nil {
-				_, err = lua.Call1(t, lua.FunctionValue(chunk))
-			}
-			return err
-		})
-		s.started = true
-		if err == nil && options.Watch != nil {
-			l.Go(func(ctx context.Context) { options.Watch(ctx, func() { l.Update(s.changed) }) })
-		}
+		_, err := load(l, options)
 		return err
 	}}
+}
+
+// load runs the script for l in a runtime of its own, which the end of l releases.
+func load(l *workbench.Load, options Options) (*script, error) {
+	s := &script{load: l, lua: lua.New(os.Stderr)}
+	runtime.SetFinalizer(s.lua, nil) // which would keep all of it in memory for good
+	var cleanup func()
+	workbench.OnEnd(l, func() error { return release(s.lua, cleanup) })
+	cleanup = lib.LoadLibs(s.lua, base.LibLoader, packagelib.LibLoader, tablelib.LibLoader, stringlib.LibLoader, mathlib.LibLoader, utf8lib.LibLoader)
+	s.deny()
+	s.provide(options.Modules)
+	err := s.limited(func(t *lua.Thread) error {
+		chunk, err := s.lua.LoadFromSourceOrCode(options.Name, []byte(options.Source), "t", lua.TableValue(s.lua.GlobalEnv()), true)
+		if err != nil {
+			return err
+		}
+		return lua.Call(t, lua.FunctionValue(chunk), nil, lua.NewTerminationWith(nil, 0, false))
+	})
+	s.started = true
+	if err == nil && options.Watch != nil {
+		l.Go(func(ctx context.Context) { options.Watch(ctx, func() { l.Update(s.changed) }) })
+	}
+	return s, err
+}
+
+// release gives up what the runtime holds. No script code runs in it afterwards.
+func release(r *lua.Runtime, cleanup func()) (err error) {
+	defer r.Close(&err)
+	if cleanup != nil {
+		cleanup()
+	}
+	return nil
+}
+
+// deny takes away what would give a script files, code from elsewhere or a say over memory.
+func (s *script) deny() {
+	globals := s.lua.GlobalEnv()
+	for _, name := range []string{"dofile", "loadfile", "collectgarbage"} {
+		s.lua.SetEnv(globals, name, lua.NilValue)
+	}
+	packages, ok := globals.Get(lua.StringValue("package")).TryTable()
+	if !ok {
+		return
+	}
+	for _, name := range []string{"searchpath", "searchers"} {
+		s.lua.SetEnv(packages, name, lua.NilValue)
+	}
 }
 
 // script belongs to the window's goroutine.
@@ -104,32 +134,40 @@ type script struct {
 	listeners []lua.Value
 }
 
+// limited runs fn with the limits, and with no files.
 func (s *script) limited(fn func(*lua.Thread) error) error {
 	t := s.lua.MainThread()
-	_, err := t.CallContext(lua.RuntimeContextDef{HardLimits: limits, RequiredFlags: safe}, func() error { return fn(t) })
+	files, err := t.FSAccess().Restrict(nil)
 	if err != nil {
-		message := err.Error()
-		return errors.New(strings.ToValidUTF8(message[:min(len(message), maxError)], "?"))
+		return fmt.Errorf("the script's files cannot be closed to it: %w", err)
 	}
-	return nil
+	ctx, err := t.CallContext(lua.RuntimeContextDef{HardLimits: limits, RequiredFlags: safe, FSAccess: files},
+		func() error { return fn(t) })
+	if err == nil && ctx.Status() == lua.StatusKilled {
+		err = errors.New("the script was stopped")
+	}
+	if err == nil {
+		return nil
+	}
+	message := err.Error() // which runs no script code
+	return errors.New(strings.ToValidUTF8(message[:min(len(message), maxError)], "?"))
 }
 
 // call runs a function of the script. It panics if that fails; the workbench, which is
 // always below on the stack, takes the extension down then.
 func (s *script) call(fn lua.Value, args ...string) lua.Value {
-	var result lua.Value
-	err := s.limited(func(t *lua.Thread) (err error) {
+	result := lua.NewTerminationWith(nil, 1, false)
+	err := s.limited(func(t *lua.Thread) error {
 		values := make([]lua.Value, len(args))
 		for i, arg := range args {
 			values[i] = lua.StringValue(arg)
 		}
-		result, err = lua.Call1(t, fn, values...)
-		return err
+		return lua.Call(t, fn, values, result)
 	})
 	if err != nil {
 		panic(err)
 	}
-	return result
+	return result.Get(0)
 }
 
 func (s *script) changed() {
@@ -145,15 +183,7 @@ func (s *script) provide(modules map[string]Module) {
 		for name, answer := range module {
 			s.function(table, name, 1, func(c *lua.GoCont) (lua.Value, error) {
 				question, _ := c.Arg(0).TryString()
-				rows := lua.NewTable()
-				for i, row := range answer(question) {
-					fields := lua.NewTable()
-					for key, value := range row {
-						s.lua.SetEnv(fields, key, lua.StringValue(value))
-					}
-					s.lua.SetTable(rows, lua.IntValue(int64(i+1)), lua.TableValue(fields))
-				}
-				return lua.TableValue(rows), nil
+				return lua.TableValue(s.copied(answer(question))), nil
 			})
 		}
 		s.lua.SetEnv(s.lua.GlobalEnv(), name, lua.TableValue(table))
@@ -175,6 +205,23 @@ func (s *script) provide(modules map[string]Module) {
 		})
 	}
 	s.lua.SetEnv(s.lua.GlobalEnv(), "workbench", lua.TableValue(host))
+}
+
+// copied returns rows as a table of the script, which pays for what is copied.
+func (s *script) copied(rows []Row) *lua.Table {
+	table := lua.NewTable()
+	for i, row := range rows {
+		s.lua.RequireCPU(1)
+		fields := lua.NewTable()
+		for key, value := range row {
+			size := len(key) + len(value)
+			s.lua.RequireCPU(uint64(1 + size))
+			s.lua.RequireBytes(size)
+			s.lua.SetEnv(fields, key, lua.StringValue(value))
+		}
+		s.lua.SetTable(table, lua.IntValue(int64(i+1)), lua.TableValue(fields))
+	}
+	return table
 }
 
 // function puts a function of Go into a table. Its arguments are always there, but may be nil.

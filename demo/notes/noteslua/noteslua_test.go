@@ -3,6 +3,7 @@ package noteslua_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -274,4 +275,128 @@ func TestMoreMentionsThanFit(t *testing.T) {
 			d.waitLink("NOTE-1", true)
 		})
 	}
+}
+
+// ledger is a service of one note whose write is held until the test accepts it, and whose
+// readers learn of it only when the test publishes it.
+type ledger struct {
+	asked  chan notes.Request
+	answer chan struct{}
+
+	mu        sync.Mutex
+	read      notes.List // what readers see
+	published []notes.Change
+	written   []notes.Change // accepted and not yet published
+}
+
+func newLedger(note notes.Note) *ledger {
+	return &ledger{asked: make(chan notes.Request, 1), answer: make(chan struct{}), read: notes.List{Notes: []notes.Note{note}}}
+}
+
+func (l *ledger) List(context.Context) (notes.List, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.read, nil
+}
+
+func (l *ledger) Changes(_ context.Context, after notes.Position, _ time.Duration) ([]notes.Change, error) {
+	time.Sleep(time.Millisecond)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.published[int(after):]), nil
+}
+
+func (l *ledger) Write(ctx context.Context, r notes.Request) notes.Result {
+	l.asked <- r
+	select {
+	case <-l.answer:
+	case <-ctx.Done():
+		return notes.Result{Outcome: notes.Unknown}
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	note := notes.Note{ID: r.ID, Text: r.Text}
+	l.written = append(l.written, notes.Change{At: l.read.At + 1, Note: note})
+	return notes.Result{Outcome: notes.Accepted, Note: note}
+}
+
+func (l *ledger) publish() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for _, change := range l.written {
+		l.read = l.read.Apply(change)
+		l.published = append(l.published, change)
+	}
+	l.written = nil
+}
+
+// rows is a panel that lists what the script reads, after it has changed a row it read.
+const rows = `
+workbench.panel {
+	id = "rows", title = "Rows", icon = "M3 3h18v18h-18Z", side = "right",
+	build = function()
+		local first = notes.all()[1]
+		first.text = "changed by the script"
+		local texts = {}
+		for _, note in ipairs(notes.all()) do
+			texts[#texts + 1] = { text = note.instance .. " has " .. (note.text:gsub("NOTE%-", "no. ")) }
+		end
+		return texts
+	end,
+}
+`
+
+// The script reads copies of what the service was last listed with.
+func TestScriptReadsTheNotesLastListed(t *testing.T) {
+	work := newLedger(notes.Note{ID: "NOTE-1", Text: "see NOTE-2"})
+	home := &shelf{notes: []notes.Note{{ID: "NOTE-2", Text: "at home"}}}
+	bench := workbench.New(t.Context(), basic.Text{Content: "middle"})
+	t.Cleanup(bench.Close)
+	for _, ext := range []workbench.Extension{
+		notesui.New(notesui.Options{Instance: "Work", Icon: icons.Document(), Notes: work, Every: time.Millisecond,
+			Trouble: func() notesui.Trouble { return notesui.Trouble{} }}),
+		noteslua.New(noteslua.Script+rows, time.Millisecond, noteslua.Instance{Name: "Work", Notes: work}, noteslua.Instance{Name: "Home", Notes: home}),
+	} {
+		if err := bench.Load(ext); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d := &demo{t: t, bench: bench, Tester: gowakutest.New(t, bench.Window(), gowakutest.Options{Width: 1100, Height: 800, Fonts: [][]byte{goregular.TTF}})}
+	count := func() string {
+		n, _ := d.FindRole(semantics.RoleButton, "Mentions")
+		return n.Value
+	}
+	// reads fails unless the script has the note of Work with this text, and one mention
+	// for as long as that text has one.
+	reads := func(text, mentions string) {
+		t.Helper()
+		d.Tap("Rows")
+		d.sees("Work has "+text, true)
+		d.sees("Home has at home", true)
+		if got := count(); got != mentions {
+			t.Fatalf("Mentions counts %q, want %q\n%s", got, mentions, d.Dump())
+		}
+		d.Tap("Close Rows")
+	}
+	d.WaitUntil(func() bool { return count() == "1" }, 0)
+	if err := bench.Open("Work", notesui.Panel, "NOTE-1"); err != nil {
+		t.Fatal(err)
+	}
+	d.wait("Text of NOTE-1", true)
+	d.Tap("Text of NOTE-1")
+	d.Key(input.KeyA, input.ModControl)
+	d.Type("done")
+	<-work.asked
+	reads("see no. 2", "1") // the save waits
+	work.answer <- struct{}{}
+	d.wait("Saved", true)
+	reads("see no. 2", "1") // accepted, and not yet listed
+	work.publish()
+	d.WaitUntil(func() bool { return count() == "" }, 0)
+	reads("done", "")
+
+	home.fail(notes.ErrUnreachable)
+	d.Tap("Rows")
+	d.wait("Home has at home", false)
+	d.sees("Work has done", true)
 }
