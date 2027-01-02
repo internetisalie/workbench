@@ -27,19 +27,39 @@ type Extension struct {
 // was asked for in an old one reaches the new one.
 type Load struct {
 	workbench *Workbench
-	name      string
-	number    int // tells this loading from every other
-	ctx       context.Context
-	cancel    context.CancelFunc
-	side      Side
-	ended     bool
-	failing   bool // it is about to end
-	invalid   error
+	identity
+	span
+	registry
+	hooks
+	invalid error
+}
 
+type identity struct {
+	name   string
+	number int // tells this loading from every other
+	side   Side
+}
+
+// span is how long a loading lasts.
+type span struct {
+	ctx     context.Context
+	cancel  context.CancelFunc
+	ended   bool
+	failing bool // it is about to end
+}
+
+// registry holds what a loading has registered.
+type registry struct {
 	panels   []*Panel
 	commands []Command
 	settings []settingRow
 	links    []Link
+}
+
+// hooks are what a loading wants to hear before it ends; see BeforeClose and OnEnd.
+type hooks struct {
+	beforeClose func() bool
+	onEnd       []func() error
 }
 
 // Side is the rail that a panel's button is on.
@@ -105,22 +125,23 @@ func (l *Load) Command(command Command) {
 }
 
 // Go runs fn on a goroutine of its own. Its context ends when the extension is unloaded.
+// Drain waits for fn, and once the workbench is closed, fn is not run.
 func (l *Load) Go(fn func(context.Context)) {
-	go func() {
-		err := contain(func() error { fn(l.ctx); return nil })
-		if err != nil {
-			l.workbench.post(func() { l.fail(err) })
+	w := l.workbench
+	w.start(func() {
+		if err := contain(func() error { fn(l.ctx); return nil }); err != nil {
+			w.post(func() { l.fail(err) })
 		}
-	}()
+	})
 }
 
 // Update runs fn on the window's goroutine and draws the window again. Once the extension
 // is unloaded, fn is dropped.
 func (l *Load) Update(fn func()) { l.workbench.post(func() { l.call(fn) }) }
 
-// call runs a callback of the extension, unless it is gone.
+// call runs a callback of the extension, unless it is gone or about to go.
 func (l *Load) call(fn func()) {
-	if l.ended {
+	if l.stopped() {
 		return
 	}
 	if err := contain(func() error { fn(); return nil }); err != nil {
@@ -158,7 +179,6 @@ func (p *Panel) Open(record string) {
 // Close hides the panel. It opens again at the same record.
 func (p *Panel) Close() {
 	if p.shown() {
-		p.forget()
 		p.load.workbench.open[p.options.Side] = nil
 		p.load.workbench.changed()
 	}
@@ -174,4 +194,7 @@ func (p *Panel) toggle() {
 
 func (p *Panel) shown() bool { return p.load.workbench.open[p.options.Side] == p }
 
-func (p *Panel) key() string { return p.load.name + "/" + p.options.ID }
+// panelID names the request rows of a panel, which outlive its loading.
+type panelID struct{ extension, panel string }
+
+func (p *Panel) key() panelID { return panelID{p.load.name, p.options.ID} }

@@ -14,7 +14,6 @@ import (
 	"log/slog"
 	"runtime/debug"
 	"slices"
-	"sync"
 
 	"github.com/bankai-tensei/gowaku"
 	"github.com/bankai-tensei/gowaku/icons"
@@ -22,27 +21,38 @@ import (
 
 // Workbench holds the loaded extensions and what the window shows of them.
 type Workbench struct {
-	ctx  context.Context
-	home gowaku.Widget
-	view *windowState // nil while there is no window
+	home   gowaku.Widget
+	view   *windowState // nil while there is no window
+	secret string       // in the addresses of links
+	shelf
+	history
+	queue
+	lifetime
+}
 
-	loads   []*Load
-	open    [2]*Panel // by Side
-	opening int       // numbers each opening of a panel
-	loading int       // numbers each loading of an extension
-	secret  string    // in the addresses of links
-	// These outlive panels and loads. They are kept by extension and panel or setting.
-	requests map[string][]*request
-	values   map[string]any
+// shelf holds the loaded extensions and which of their panels are open.
+type shelf struct {
+	loads    []*Load
+	open     [2]*Panel // by Side
+	opening  int       // numbers each opening of a panel
+	loading  int       // numbers each loading of an extension
+	released []error   // what the releases of loadings have returned
+}
 
-	mu     sync.Mutex // guards the fields below
-	queued []func()
-	wake   func()
+// history holds what outlives panels and loads, by extension and panel or setting.
+type history struct {
+	requests map[panelID][]*request
+	values   map[settingID]any
 }
 
 // New returns a workbench with home in the middle of its window. Requests run under ctx.
 func New(ctx context.Context, home gowaku.Widget) *Workbench {
-	w := &Workbench{ctx: ctx, home: home, secret: rand.Text(), requests: map[string][]*request{}, values: map[string]any{}}
+	w := &Workbench{home: home, secret: rand.Text(),
+		history:  history{requests: map[panelID][]*request{}, values: map[settingID]any{}},
+		queue:    queue{posted: make(chan struct{}, 1)},
+		lifetime: lifetime{drained: make(chan struct{})},
+	}
+	w.ctx, w.cancel = context.WithCancel(ctx)
 	_ = w.Load(settingsExtension(w)) // a failure shows in its panel, like any other
 	return w
 }
@@ -54,7 +64,7 @@ func (w *Workbench) Load(ext Extension) error {
 		return fmt.Errorf("extension %q is already loaded", ext.Name)
 	}
 	w.loading++
-	l := &Load{workbench: w, name: ext.Name, number: w.loading, side: ext.Side}
+	l := &Load{workbench: w, identity: identity{name: ext.Name, number: w.loading, side: ext.Side}}
 	l.ctx, l.cancel = context.WithCancel(w.ctx)
 	w.loads = append(w.loads, l)
 	err := contain(func() error { return ext.Start(l) })
@@ -84,11 +94,21 @@ func (w *Workbench) Unload(name string) {
 	w.changed()
 }
 
-// Close unloads every extension.
+// Close ends the workbench for good. It refuses new requests, but first lets every loading
+// that asked for it with BeforeClose send what it still has to, and waits for the answers.
+// Then it cancels the requests and loadings and unloads every extension. Drain waits for
+// what still runs. A second Close does nothing.
 func (w *Workbench) Close() {
+	if w.closing {
+		return
+	}
+	w.closing = true
+	settle(w)
+	w.seal()
 	for len(w.loads) > 0 {
 		w.Unload(w.loads[len(w.loads)-1].name)
 	}
+	w.drop()
 }
 
 // Open opens a panel of an extension at a record. An empty record is the panel itself.
@@ -119,32 +139,8 @@ func (w *Workbench) changed() {
 	}
 }
 
-// post runs fn on the window's goroutine, or once there is a window.
-func (w *Workbench) post(fn func()) {
-	w.mu.Lock()
-	w.queued = append(w.queued, fn)
-	wake := w.wake
-	w.mu.Unlock()
-	if wake != nil {
-		wake()
-	}
-}
-
-func (w *Workbench) setWake(wake func()) {
-	w.mu.Lock()
-	w.wake = wake
-	w.mu.Unlock()
-	if wake != nil {
-		wake()
-	}
-}
-
 func (w *Workbench) runQueued() {
-	w.mu.Lock()
-	queued := w.queued
-	w.queued = nil
-	w.mu.Unlock()
-	for _, fn := range queued {
+	for _, fn := range w.take() {
 		fn()
 	}
 	w.changed()
@@ -179,7 +175,25 @@ func (l *Load) fail(err error) {
 	l.workbench.changed()
 }
 
+// abandon ends the loading after the frame that is being drawn. Until then the extension
+// is not called again.
+func (l *Load) abandon(cause error) {
+	l.failing = true
+	l.workbench.post(func() { l.fail(cause) })
+}
+
+func (l *Load) stopped() bool { return l.ended || l.failing }
+
+// end stops the loading and releases what it owns, the latest first.
 func (l *Load) end() {
+	if l.ended {
+		return
+	}
 	l.ended = true
 	l.cancel()
+	releases := l.onEnd
+	l.onEnd = nil
+	for _, release := range slices.Backward(releases) {
+		runRelease(l, release)
+	}
 }
