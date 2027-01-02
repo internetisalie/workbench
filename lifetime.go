@@ -70,9 +70,10 @@ type lifetime struct {
 
 // crew counts the workers until no more can start and none runs.
 type crew struct {
-	mu      sync.Mutex // guards sealed and running
+	mu      sync.Mutex // guards sealed, running and additions to workers
 	sealed  bool
 	running int
+	workers sync.WaitGroup
 	drained chan struct{} // closed once admission is sealed and every worker has returned
 }
 
@@ -85,10 +86,10 @@ func (c *crew) start(fn func()) {
 		return
 	}
 	c.running++
-	go func() {
+	c.workers.Go(func() {
 		defer c.leave()
 		fn()
-	}()
+	})
 }
 
 func (c *crew) leave() {
