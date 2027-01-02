@@ -551,14 +551,17 @@ func TestClosingTheWindowWaitsForWorkers(t *testing.T) {
 	})
 }
 
+// texts are those of the notes of instance.
+func texts(t *testing.T, host *supply.Host, instance string) (all []string) {
+	t.Helper()
+	for _, note := range list(t, host, instance).Notes {
+		all = append(all, note.Text)
+	}
+	return all
+}
+
 // Closing the window sends each waiting text once, before the suppliers stop.
 func TestClosingTheWindowSavesWhatIsUnsaved(t *testing.T) {
-	texts := func(t *testing.T, host *supply.Host, instance string) (all []string) {
-		for _, note := range list(t, host, instance).Notes {
-			all = append(all, note.Text)
-		}
-		return all
-	}
 	for name, c := range map[string]struct {
 		lost, slow bool
 		stored     []string
@@ -604,6 +607,20 @@ func message(err error) string {
 	return err.Error()
 }
 
+// onALine is Shared with one note on a server, and the demo's settings to reach it over a
+// line that can be cut.
+func onALine(t *testing.T) (*supply.Host, *notestest.Line, settings) {
+	t.Helper()
+	server := start(t, supply.InFile("Server", filepath.Join(t.TempDir(), "notes"), ""))
+	supply.Of(server, "Server").Write(t.Context(), notes.Request{Number: "0", Text: "one"})
+	served := httptest.NewServer(supply.Handler(supply.Of(server, "Server")))
+	line := notestest.NewLine(t, served.URL)
+	t.Cleanup(func() { line.Cut(); served.CloseClientConnections(); served.Close() })
+	s := files(t)
+	s.shared = line.URL
+	return server, line, s
+}
+
 // Closing the window says what a server that is down did not take, and nothing if all is saved.
 func TestClosingTheWindowSaysWhatIsNotSaved(t *testing.T) {
 	edit := func(tt *gowakutest.Tester) {
@@ -629,13 +646,7 @@ func TestClosingTheWindowSaysWhatIsNotSaved(t *testing.T) {
 		"nothing unsaved":                {false, []func(*gowakutest.Tester){edit, add}, "", []string{"one more", "two"}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			server := start(t, supply.InFile("Server", filepath.Join(t.TempDir(), "notes"), ""))
-			supply.Of(server, "Server").Write(t.Context(), notes.Request{Number: "0", Text: "one"})
-			served := httptest.NewServer(supply.Handler(supply.Of(server, "Server")))
-			line := notestest.NewLine(t, served.URL)
-			t.Cleanup(func() { line.Cut(); served.CloseClientConnections(); served.Close() })
-			s := files(t)
-			s.shared = line.URL
+			server, line, s := onALine(t)
 			said := make(told, 4)
 			demo := &closer{w: loaded(t, start(t, s.table()...), s), after: func() <-chan time.Time { return nil }, stderr: said}
 			tt := gowakutest.New(t, demo.app().Home, gowakutest.Options{Width: 1200, Height: 760, Fonts: [][]byte{goregular.TTF}})
@@ -651,11 +662,7 @@ func TestClosingTheWindowSaysWhatIsNotSaved(t *testing.T) {
 			if got := message(demo.err); got != c.reported || len(said) != 0 {
 				t.Fatalf("closing returned %q, want %q, and said %d more", got, c.reported, len(said))
 			}
-			var stored []string
-			for _, note := range list(t, server, "Server").Notes {
-				stored = append(stored, note.Text)
-			}
-			if !slices.Equal(stored, c.stored) {
+			if stored := texts(t, server, "Server"); !slices.Equal(stored, c.stored) {
 				t.Fatalf("the server has %q, want %q", stored, c.stored)
 			}
 		})
