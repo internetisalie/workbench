@@ -103,8 +103,6 @@ func serveDatabase(t *testing.T) (address string) {
 }
 
 // Proof 7. The integration test repeats it with a server in a container.
-//
-// loom:tc LDT-065-REQ#TC-33a
 func TestBehavior(t *testing.T) {
 	address, _ := serve(t, "127.0.0.1:0", file(t))
 	for name, row := range map[string]supply.Row{
@@ -386,8 +384,6 @@ func requireUnknownWrite(t *testing.T, service notes.Notes, given unusable) {
 }
 
 // An answer without sense is never taken for an empty list or for an outcome.
-//
-// loom:tc LDT-065-REQ#TC-12
 func TestUnusableAnswers(t *testing.T) {
 	for _, given := range unusableAnswers() {
 		host := start(t, supply.FromServer("Shared", answering(t, given.status, given.body), "", every))
@@ -399,7 +395,6 @@ func TestUnusableAnswers(t *testing.T) {
 	}
 }
 
-// loom:tc LDT-065-REQ#TC-12
 func TestPositionNoLongerKept(t *testing.T) {
 	served := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/notes/changes" {

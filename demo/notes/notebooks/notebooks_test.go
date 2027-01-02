@@ -102,13 +102,11 @@ func (c checked) holds(at notes.Position, want ...notes.Note) {
 	}
 }
 
-// loom:tc LDT-065-REQ#TC-33a
 func TestBehavior(t *testing.T) {
 	_, access := open(t, file(t))
 	notestest.Behavior(t, provider(t, access).Book("work"))
 }
 
-// loom:tc LDT-065-REQ#TC-06
 func TestNotebooksKeepTheirOwnNumbersAndNotes(t *testing.T) {
 	path := file(t)
 	for range 2 { // the second time on the database as the first left it
@@ -128,7 +126,19 @@ func requireOwnNumbers(t *testing.T, api *notebooks.API) {
 	home.holds(1, notes.Note{ID: "NOTE-1", Text: "milk"})
 }
 
-// loom:tc LDT-065-REQ#TC-18
+func TestAnEditStaysInItsNotebook(t *testing.T) {
+	_, access := open(t, file(t))
+	api := provider(t, access)
+	work, home := checked{t: t, book: api.Book("work")}, checked{t: t, book: api.Book("home")}
+	work.write(notes.Request{Number: "A", Text: "tea"}, accepted("NOTE-1", "tea"))
+	work.write(notes.Request{Number: "B", Text: "bread"}, accepted("NOTE-2", "bread"))
+	home.write(notes.Request{Number: "A", Text: "milk"}, accepted("NOTE-1", "milk"))
+
+	home.write(notes.Request{Number: "B", ID: "NOTE-2", Text: "rye"}, refused("there is no NOTE-2"))
+	work.write(notes.Request{Number: "C", ID: "NOTE-1", Text: "coffee"}, accepted("NOTE-1", "coffee"))
+	home.holds(1, notes.Note{ID: "NOTE-1", Text: "milk"})
+}
+
 func TestANumberIsAnsweredAsRecorded(t *testing.T) {
 	path := file(t)
 	owner, access := open(t, path)
@@ -156,7 +166,6 @@ func TestARepeatAfterALaterEdit(t *testing.T) {
 	work.holds(2, notes.Note{ID: "NOTE-1", Text: "milk"})
 }
 
-// loom:tc LDT-065-REQ#TC-20
 func TestAFailedAndAnUncertainWrite(t *testing.T) {
 	_, access := open(t, file(t))
 	work := checked{t: t, book: provider(t, access).Book("work")}
@@ -339,7 +348,6 @@ func twoDatabases(t *testing.T) (first, second *database.Access) {
 	return first, second
 }
 
-// loom:tc LDT-065-REQ#TC-33
 func TestTwoDatabasesOnOneFile(t *testing.T) {
 	first, second := twoDatabases(t)
 	books := [2]notes.Notes{provider(t, first).Book("work"), provider(t, second).Book("work")}
@@ -365,7 +373,6 @@ func heldElsewhere(t *testing.T) (other *database.Access, release func()) {
 	return second, holdOpen(t, first, uncommittedNote(t))
 }
 
-// loom:tc LDT-065-REQ#TC-33
 func TestAWriteWaitsForTheOtherTransaction(t *testing.T) {
 	second, release := heldElsewhere(t)
 	behind, calling := announcing(t, second)

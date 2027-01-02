@@ -207,7 +207,6 @@ func cancelledWaiter(t *testing.T, owner *Owner) error {
 	return <-ended
 }
 
-// loom:tc LDT-065-REQ#TC-20
 func TestAWaitingTransactionIsCancelled(t *testing.T) {
 	err := cancelledWaiter(t, open(t, filepath.Join(t.TempDir(), "notes.db")))
 	if !errors.Is(err, context.Canceled) || errors.Is(err, ErrUnconfirmed) {
