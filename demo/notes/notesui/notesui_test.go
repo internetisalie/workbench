@@ -239,9 +239,14 @@ func called(tt *gowakutest.Tester, m *memory, n int) {
 	tt.WaitUntil(func() bool { return len(m.calls()) == n }, 0)
 }
 
-func shows(tt *gowakutest.Tester, label string) bool {
-	_, ok := tt.Find(label)
-	return ok
+func lacks(tt *gowakutest.Tester, label string) {
+	tt.WaitUntil(func() bool { _, ok := tt.Find(label); return !ok }, 0)
+}
+
+// stall lets no list be read, so that what is saved stays the field's own text.
+func stall(tt *gowakutest.Tester, m *memory) {
+	m.fail(notes.ErrUnreachable)
+	wait(tt, "This list may be old.")
 }
 
 // Each text is saved as the note's own, whichever note is shown when the save goes out.
@@ -302,7 +307,7 @@ func TestAutosaveKeepsATextThatNoStoreTakes(t *testing.T) {
 		t.Fatalf("sent %+v", calls)
 	}
 	tt.Type("new")
-	wait(tt, "Saved")
+	wait(tt, "NOTE-1 new")
 	if got, want := texts(m.written()), []string{"NOTE-1 new"}; !slices.Equal(got, want) {
 		t.Fatalf("written %q, want %q", got, want)
 	}
@@ -331,14 +336,17 @@ func TestFieldShowsTheTextUntilTheListHasIt(t *testing.T) {
 		m.publish("NOTE-2", "other")
 		wait(tt, "NOTE-2 other")
 		field(t, tt, "mine")
+		stall(tt, m)
 		close(m.hold)
 		wait(tt, "Saved")
+		field(t, tt, "mine")
+		m.fail(nil)
 		wait(tt, "NOTE-1 mine")
+		lacks(tt, "Saved")
 		field(t, tt, "mine")
 		m.publish("NOTE-1", "theirs")
 		wait(tt, "NOTE-1 theirs")
 		field(t, tt, "theirs")
-		gone(t, tt, "Saved")
 	})
 	t.Run("refused", func(t *testing.T) {
 		m, tt := edited(t, func(m *memory) { m.refuse = "no room" })
@@ -395,7 +403,8 @@ func TestLostSaveIsAskedAgainOnlyOnRequest(t *testing.T) {
 	m.hold <- struct{}{}
 	called(tt, m, 4)
 	m.hold <- struct{}{}
-	wait(tt, "Saved")
+	lacks(tt, "Saving…")
+	lacks(tt, "Save uncertain")
 	calls := m.calls()
 	if got, want := texts(calls), []string{"NOTE-1 tea", "NOTE-1 tea", "NOTE-1 tea", "NOTE-1 milk"}; !slices.Equal(got, want) {
 		t.Fatalf("asked %q, want %q", got, want)
@@ -581,7 +590,7 @@ func TestFieldFollowsAfterSave(t *testing.T) {
 	wait(tt, "NOTE-1 one")
 	typeIn(tt, "Text of NOTE-1", "!")
 	wait(tt, "NOTE-1 one!")
-	wait(tt, "Saved")
+	lacks(tt, "Saving…")
 	if v := value(t, tt, "Text of NOTE-1"); v != "one!" {
 		t.Fatalf("the field shows %q", v)
 	}
@@ -663,9 +672,8 @@ func TestLongSaveLeavesFieldAndStatusInView(t *testing.T) {
 	w, tt := show(t, m)
 	open(t, w, tt, "NOTE-1")
 	wait(tt, "Text of NOTE-1")
+	stall(tt, m)
 	typeIn(tt, "Text of NOTE-1", strings.Repeat("a long note ", 100))
-	long := value(t, tt, "Text of NOTE-1")
-	wait(tt, "NOTE-1 "+long)
 	wait(tt, "Saved")
 	field, ok := tt.FindRole(semantics.RoleTextField, "Text of NOTE-1")
 	if !ok {
