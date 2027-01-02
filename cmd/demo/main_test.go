@@ -502,7 +502,7 @@ func (d *closing) edit(t *testing.T) {
 	tt.Tap("Close Work")
 	tt.Tap(shared)
 	edit("NOTE-1 one", "NOTE-1", "A")
-	tt.WaitUntil(func() bool { return len(d.gate.asked) == 1 }, 0)
+	d.gate.asked <- <-d.gate.asked // the first save of Shared is held by now, and still to be answered
 	tt.Type("B")
 	edit("NOTE-2 two", "NOTE-2", "X")
 	tt.Tap("Close " + shared)
