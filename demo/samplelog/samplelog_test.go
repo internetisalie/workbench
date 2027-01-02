@@ -128,12 +128,10 @@ func beside(name string, open source) workbench.Extension {
 	}}
 }
 
-// filtersItsOwn writes a line into the open viewer and fails unless it has the controls,
-// shows and copies that line, and had no filter before.
-func filtersItsOwn(t *testing.T, tt *gowakutest.Tester, lines *logs.Lines, name string) {
+// filtersItsOwn fails unless the open viewer, which has the one line of name, has the
+// controls, had no filter before, and shows and copies that line.
+func filtersItsOwn(t *testing.T, tt *gowakutest.Tester, name string) {
 	t.Helper()
-	lines.Write("stdout", []byte("line of "+name+"\n"))
-	tt.Settle()
 	if filter, _ := tt.Find("Filter logs"); filter.Value != "" {
 		t.Fatalf("%s opens with the filter %q", name, filter.Value)
 	}
@@ -156,7 +154,9 @@ func TestAnotherExtensionHasTheSameViewer(t *testing.T) {
 	_, tt := loaded(t, extension(lines.source("Sample log")), beside("Other", lines.source("Other")))
 	for _, name := range []string{"Sample log", "Other"} {
 		tt.Tap(name)
-		filtersItsOwn(t, tt, lines[name], name)
+		lines[name].Write("stdout", []byte("line of "+name+"\n"))
+		tt.Settle()
+		filtersItsOwn(t, tt, name)
 		tt.Tap("Close " + name)
 	}
 }
