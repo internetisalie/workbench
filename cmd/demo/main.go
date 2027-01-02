@@ -183,9 +183,15 @@ func run(ctx context.Context, s settings) (err error) {
 		return err
 	}
 	defer func() { err = errors.Join(err, host.Close(ctx)) }()
+	return show(ctx, quit, host, s)
+}
+
+// show has the window with the extensions until it is closed, and then closes the
+// workbench, while the suppliers are still there.
+func show(ctx, quit context.Context, host *supply.Host, s settings) (err error) {
 	w := workbench.New(ctx, welcome{})
 	c := &closer{w: w, after: func() <-chan time.Time { return time.After(patience) }, stderr: os.Stderr}
-	defer func() { // also if the window never opened, and before the suppliers stop
+	defer func() { // also if the window never opened
 		c.close()
 		err = errors.Join(err, c.err)
 	}()

@@ -143,7 +143,7 @@ func (p *Panel) Submit(r Request) {
 // record, and while the window closes. It reports whether r went out: if the loading has
 // stopped, Do is nil or the target waits, nothing happens and no row stands in the panel.
 func (p *Panel) SubmitAlways(r Request) bool {
-	if p.load.stopped() || r.Do == nil || p.waiting(r.target()) {
+	if stopped(p.load) || r.Do == nil || p.waiting(r.target()) {
 		return false
 	}
 	w := p.load.workbench
@@ -163,7 +163,7 @@ func (p *Panel) waiting(target string) bool {
 
 func (p *Panel) check(r Request) error {
 	switch {
-	case p.load.stopped():
+	case stopped(p.load):
 		return errors.New("the extension has stopped")
 	case p.load.workbench.closing:
 		return errors.New("the window is closing")
@@ -241,7 +241,7 @@ func (q *request) tell(result Result) {
 // closes, and while another request for the same target waits.
 func (q *request) canRepeat() bool {
 	p := q.panel
-	return q.Outcome == Unknown && !p.load.stopped() && !p.load.workbench.closing && !p.waiting(q.target())
+	return q.Outcome == Unknown && !stopped(p.load) && !p.load.workbench.closing && !p.waiting(q.target())
 }
 
 // remove takes the row of q away, and reports whether it was there.

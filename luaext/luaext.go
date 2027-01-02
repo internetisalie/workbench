@@ -86,7 +86,7 @@ func load(l *workbench.Load, options Options) (*script, error) {
 	var cleanup func()
 	workbench.OnEnd(l, func() error { return release(s.lua, cleanup) })
 	cleanup = lib.LoadLibs(s.lua, base.LibLoader, packagelib.LibLoader, tablelib.LibLoader, stringlib.LibLoader, mathlib.LibLoader, utf8lib.LibLoader)
-	s.deny()
+	deny(s)
 	s.provide(options.Modules)
 	err := s.limited(func(t *lua.Thread) error {
 		chunk, err := s.lua.LoadFromSourceOrCode(options.Name, []byte(options.Source), "t", lua.TableValue(s.lua.GlobalEnv()), true)
@@ -112,7 +112,7 @@ func release(r *lua.Runtime, cleanup func()) (err error) {
 }
 
 // deny takes away what would give a script files, code from elsewhere or a say over memory.
-func (s *script) deny() {
+func deny(s *script) {
 	globals := s.lua.GlobalEnv()
 	for _, name := range []string{"dofile", "loadfile", "collectgarbage"} {
 		s.lua.SetEnv(globals, name, lua.NilValue)
@@ -141,8 +141,8 @@ func (s *script) limited(fn func(*lua.Thread) error) error {
 	if err != nil {
 		return fmt.Errorf("the script's files cannot be closed to it: %w", err)
 	}
-	def := lua.RuntimeContextDef{HardLimits: limits, RequiredFlags: safe, FSAccess: files}
-	ctx, err := t.CallContext(def, func() error { return fn(t) })
+	ctx, err := t.CallContext(lua.RuntimeContextDef{HardLimits: limits, RequiredFlags: safe, FSAccess: files},
+		func() error { return fn(t) })
 	if err == nil && ctx.Status() == lua.StatusKilled {
 		err = errors.New("the script was stopped")
 	}
@@ -183,7 +183,7 @@ func (s *script) provide(modules map[string]Module) {
 		for name, answer := range module {
 			s.function(table, name, 1, func(c *lua.GoCont) (lua.Value, error) {
 				question, _ := c.Arg(0).TryString()
-				return lua.TableValue(s.copied(answer(question))), nil
+				return lua.TableValue(copied(s, answer(question))), nil
 			})
 		}
 		s.lua.SetEnv(s.lua.GlobalEnv(), name, lua.TableValue(table))
@@ -208,7 +208,7 @@ func (s *script) provide(modules map[string]Module) {
 }
 
 // copied returns rows as a table of the script, which pays for what is copied.
-func (s *script) copied(rows []Row) *lua.Table {
+func copied(s *script, rows []Row) *lua.Table {
 	table := lua.NewTable()
 	for i, row := range rows {
 		s.lua.RequireCPU(1)

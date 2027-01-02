@@ -71,7 +71,7 @@ type typed struct {
 func New(options Options) workbench.Extension {
 	return workbench.Extension{Name: options.Instance, Start: func(l *workbench.Load) error {
 		x := &extension{Options: options, load: l, typed: typed{saves: autosave{edits: map[string]*edit{}}}}
-		workbench.BeforeClose(l, x.beforeClose)
+		workbench.BeforeClose(l, func() bool { return beforeClose(x) })
 		x.newestFirst = workbench.Declare(l, "Newest note first", false)
 		x.panel = l.Panel(workbench.PanelOptions{
 			ID: Panel, Title: x.Instance, Icon: x.Icon, Side: x.Side,
@@ -226,29 +226,33 @@ func (s *viewState) list(ctx gowaku.BuildContext) gowaku.Widget {
 
 // editor changes the text of the record that is shown, and saves it by itself.
 func (s *viewState) editor(ctx gowaku.BuildContext) gowaku.Widget {
-	x, id := s.Widget().x, s.Widget().record
+	x := s.Widget().x
 	note, ok := s.note()
 	if !ok {
-		return basic.Text{Content: id + " is not in this list."}
-	}
-	text := note.Text
-	if e := x.saves.edits[id]; e != nil {
-		text = e.text
-	}
-	change := func(v string) {
-		x.saves.change(id, v)
-		x.send()
-		s.SetState(func() {})
+		return basic.Text{Content: s.Widget().record + " is not in this list."}
 	}
 	children := []gowaku.Widget{
 		// A long text scrolls by itself, so that the field and its status stay in reach.
 		basic.ConstrainedBox{MaxHeight: max(120, basic.WindowSizeOf(ctx).H/4), Child: basic.Scroll{Fit: true, Child: x.load.Prose(x.Instance, note.Text)}},
-		field.Input{Label: "Text of " + id, Value: text, OnChange: change},
+		textField(s, note),
 	}
-	if status := x.saves.status(id); status != "" {
+	if status := x.saves.status(note.ID); status != "" {
 		children = append(children, basic.Text{Content: status, Style: basic.ThemeOf(ctx).Text.Caption})
 	}
 	return basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Spacing: theme.Space8, Children: children}
+}
+
+// textField edits the text of note, which is saved as it changes.
+func textField(s *viewState, note notes.Note) gowaku.Widget {
+	x, text := s.Widget().x, note.Text
+	if e := x.saves.edits[note.ID]; e != nil {
+		text = e.text
+	}
+	return field.Input{Label: "Text of " + note.ID, Value: text, OnChange: func(v string) {
+		x.saves.change(note.ID, v)
+		send(x)
+		s.SetState(func() {})
+	}}
 }
 
 func (x *extension) troubleNotice(ctx gowaku.BuildContext) gowaku.Widget {

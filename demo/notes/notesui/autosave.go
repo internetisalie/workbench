@@ -99,7 +99,7 @@ func check(id, text string) error {
 }
 
 // send saves the next text that waits.
-func (x *extension) send() {
+func send(x *extension) {
 	id, ok := x.saves.next()
 	if !ok {
 		return
@@ -111,24 +111,24 @@ func (x *extension) send() {
 	x.saves.waiting = slices.DeleteFunc(x.saves.waiting, func(other string) bool { return other == id })
 	r := x.write(id, e.text)
 	r.Target = id
-	r.State = func(result workbench.Result) { x.heard(id, save, result) }
+	r.State = func(result workbench.Result) { heard(x, id, save, result) }
 	// It does not go out only once the loading has stopped, and then nothing is left to keep.
 	x.panel.SubmitAlways(r)
 }
 
 // heard takes what the workbench says of a save, and sends what waits.
-func (x *extension) heard(id string, save int, result workbench.Result) {
+func heard(x *extension, id string, save int, result workbench.Result) {
 	if e := x.saves.edits[id]; e != nil && e.save == save {
 		e.result = result
 	}
-	x.send()
+	send(x)
 }
 
 // beforeClose sends what waits, and reports whether a save has no answer yet.
-func (x *extension) beforeClose() bool {
+func beforeClose(x *extension) bool {
 	if !x.saves.closing {
 		x.saves.closing = true
-		x.send()
+		send(x)
 	}
 	return x.saves.unanswered()
 }

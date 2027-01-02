@@ -141,7 +141,7 @@ func (l *Load) Update(fn func()) { l.workbench.post(func() { l.call(fn) }) }
 
 // call runs a callback of the extension, unless it is gone or about to go.
 func (l *Load) call(fn func()) {
-	if l.stopped() {
+	if stopped(l) {
 		return
 	}
 	if err := contain(func() error { fn(); return nil }); err != nil {
