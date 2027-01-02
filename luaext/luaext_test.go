@@ -114,14 +114,14 @@ func TestScriptThatFailsIsContained(t *testing.T) {
 	}{
 		"syntax":       {"workbench.panel{", "Script", true},
 		"start":        {`error("no luck")`, "no luck", true},
-		"endless":      {forever, "CPU limit", true},
+		"endless":      {forever, "limit of", true}, // of computing or of time, whichever comes first
 		"memory":       {`local s = "x" while true do s = s .. s end`, "memory limit", true},
 		"no title":     {`workbench.panel{id = "main", build = print}`, `"title" must be a string`, true},
 		"no files":     {`io.open("x")`, "nil value", true},
 		"no scripts":   {`dofile("/etc/passwd")`, "nil value", true},
-		"pcall":        {`pcall(function() ` + forever + ` end)`, "CPU limit", true},
+		"pcall":        {`pcall(function() ` + forever + ` end)`, "limit of", true},
 		"draw":         {start + `error("no pencil") end}`, "no pencil", false},
-		"draw forever": {start + forever + ` end}`, "CPU limit", false},
+		"draw forever": {start + forever + ` end}`, "limit of", false},
 		"draw nothing": {start + `end}`, "must return a list", false},
 		"command":      {start + `return {} end} workbench.command{name = "Go", run = function() error("no go") end}`, "no go", false},
 		"late":         {start + `return {} end} workbench.command{name = "Go", run = function() workbench.setting("x", 1) end}`, "only while", false},
