@@ -425,9 +425,8 @@ func TestCloseSendsTheTextBehindAnUncertainSave(t *testing.T) {
 	replace(tt, "Text of NOTE-1", "tea")
 	wait(tt, "Save uncertain")
 	replace(tt, "Text of NOTE-1", "milk")
-	w.Close()
-	if err := workbench.Drain(t.Context(), w); err != nil {
-		t.Fatal(err)
+	if got, want := closed(t, w), unsavedOfWork+`NOTE-1: "milk"`; got != want {
+		t.Fatalf("closing said %q, want %q", got, want)
 	}
 	if got, want := texts(m.calls()), []string{"NOTE-1 tea", "NOTE-1 milk"}; !slices.Equal(got, want) {
 		t.Fatalf("asked %q, want %q", got, want)

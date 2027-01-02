@@ -64,14 +64,16 @@ type extension struct {
 type typed struct {
 	draft    string // of a new note
 	revision uint64 // of the draft; every change of it advances it
+	adding   adds
 	saves    autosave
 }
 
 // New returns the extension for one instance.
 func New(options Options) workbench.Extension {
 	return workbench.Extension{Name: options.Instance, Start: func(l *workbench.Load) error {
-		x := &extension{Options: options, load: l, typed: typed{saves: autosave{edits: map[string]*edit{}, saved: map[string]string{}}}}
+		x := &extension{Options: options, load: l, typed: typed{adding: adds{}, saves: autosave{edits: map[string]*edit{}, saved: map[string]string{}}}}
 		workbench.BeforeClose(l, x.beforeClose)
+		workbench.OnEnd(l, x.discard)
 		x.newestFirst = workbench.Declare(l, "Newest note first", false)
 		x.panel = l.Panel(workbench.PanelOptions{
 			ID: Panel, Title: x.Instance, Icon: x.Icon, Side: x.Side,
@@ -127,10 +129,12 @@ func (x *extension) write(id, text string) workbench.Request {
 // it was changed since. It does so too if that is not known: the request keeps the text and
 // can be asked again, and another one could store the note twice.
 func (x *extension) add() workbench.Request {
-	r, submitted := x.write("", x.draft), x.revision
+	text, submitted := x.draft, x.revision
+	r := x.write("", text)
 	r.Revision = func() uint64 { return x.revision }
 	r.State = func(result workbench.Result) {
-		stored := result.Outcome == workbench.Accepted || result.Outcome == workbench.Unknown
+		x.adding.hear(text, result.Outcome)
+		stored :=result.Outcome == workbench.Accepted || result.Outcome == workbench.Unknown
 		if stored && x.revision == submitted {
 			x.setDraft("")
 		}
