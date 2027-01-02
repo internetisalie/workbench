@@ -27,33 +27,33 @@ func TestCloseSaysWhichChangedTextsAreNotSaved(t *testing.T) {
 		do   func(*memory, *gowakutest.Tester)
 		want string
 	}{
-		"saved": {func(_ *memory, tt *gowakutest.Tester) {
+		"saved": {do: func(_ *memory, tt *gowakutest.Tester) {
 			replace(tt, "Text of NOTE-1", "tea")
 			wait(tt, "NOTE-1 tea")
-		}, ""},
-		"refused": {func(m *memory, tt *gowakutest.Tester) {
+		}, want: ""},
+		"refused": {do: func(m *memory, tt *gowakutest.Tester) {
 			m.refuse = "no room"
 			replace(tt, "Text of NOTE-1", "tea")
 			wait(tt, "Save failed: no room")
-		}, unsavedOfWork + `NOTE-1: "tea"`},
-		"the answer lost": {func(m *memory, tt *gowakutest.Tester) {
+		}, want: unsavedOfWork + `NOTE-1: "tea"`},
+		"the answer lost": {do: func(m *memory, tt *gowakutest.Tester) {
 			m.unsure = true
 			replace(tt, "Text of NOTE-1", "tea")
 			wait(tt, "Save uncertain")
-		}, unsavedOfWork + `NOTE-1: "tea"`},
-		"refused and dismissed": {func(m *memory, tt *gowakutest.Tester) {
+		}, want: unsavedOfWork + `NOTE-1: "tea"`},
+		"refused and dismissed": {do: func(m *memory, tt *gowakutest.Tester) {
 			m.refuse = "no room"
 			replace(tt, "Text of NOTE-1", "tea")
 			wait(tt, "Save failed: no room")
 			tt.Tap("Dismiss")
 			wait(tt, "Unsaved")
-		}, unsavedOfWork + `NOTE-1: "tea"`},
-		"emptied after a save": {func(m *memory, tt *gowakutest.Tester) {
+		}, want: unsavedOfWork + `NOTE-1: "tea"`},
+		"emptied after a save": {do: func(m *memory, tt *gowakutest.Tester) {
 			stall(tt, m)
 			replace(tt, "Text of NOTE-1", "tea")
 			wait(tt, "Saved")
 			replace(tt, "Text of NOTE-1", "")
-		}, unsavedOfWork + `NOTE-1: ""`},
+		}, want: unsavedOfWork + `NOTE-1: ""`},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := with("one")
@@ -98,34 +98,34 @@ func TestCloseSaysWhichNewNotesAreNotSaved(t *testing.T) {
 		do   func(*memory, *gowakutest.Tester)
 		want string
 	}{
-		"never added": {func(*memory, *gowakutest.Tester) {}, ""},
-		"added": {func(_ *memory, tt *gowakutest.Tester) {
+		"never added": {do: func(*memory, *gowakutest.Tester) {}, want: ""},
+		"added": {do: func(_ *memory, tt *gowakutest.Tester) {
 			tt.Tap("Add note")
 			wait(tt, "NOTE-2 milk")
-		}, ""},
-		"refused": {func(m *memory, tt *gowakutest.Tester) {
+		}, want: ""},
+		"refused": {do: func(m *memory, tt *gowakutest.Tester) {
 			m.refuse = "no room"
 			tt.Tap("Add note")
 			wait(tt, "refused: no room")
-		}, unsavedOfWork + `a new note: "milk"`},
-		"the answer lost": {func(m *memory, tt *gowakutest.Tester) {
+		}, want: unsavedOfWork + `a new note: "milk"`},
+		"the answer lost": {do: func(m *memory, tt *gowakutest.Tester) {
 			m.unsure = true
 			tt.Tap("Add note")
 			wait(tt, "Ask again")
-		}, unsavedOfWork + `a new note: "milk"`},
-		"refused, then added": {func(m *memory, tt *gowakutest.Tester) {
+		}, want: unsavedOfWork + `a new note: "milk"`},
+		"refused, then added": {do: func(m *memory, tt *gowakutest.Tester) {
 			m.refuse = "no room"
 			tt.Tap("Add note")
 			wait(tt, "refused: no room")
 			m.refuse = ""
 			tt.Tap("Add note")
 			wait(tt, "NOTE-2 milk")
-		}, ""},
-		"answered while closing": {func(m *memory, tt *gowakutest.Tester) {
+		}, want: ""},
+		"answered while closing": {do: func(m *memory, tt *gowakutest.Tester) {
 			m.hold = make(chan struct{})
 			tt.Tap("Add note")
 			close(m.hold) // no frame is drawn, so only closing can take the answer
-		}, ""},
+		}, want: ""},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m := with("one")

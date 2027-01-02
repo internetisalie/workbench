@@ -567,9 +567,9 @@ func TestClosingTheWindowSavesWhatIsUnsaved(t *testing.T) {
 		stored     []string
 		reported   string
 	}{
-		"saved":             {false, false, []string{"oneAB", "twoX"}, ""},
-		"the last one lost": {true, false, []string{"oneAB", "two"}, "release of \"Shared\": not known to be saved:\nNOTE-2: \"twoX\""},
-		"past ten seconds":  {false, true, []string{"oneAB", "twoX"}, errOverrun.Error()},
+		"saved":             {lost: false, slow: false, stored: []string{"oneAB", "twoX"}, reported: ""},
+		"the last one lost": {lost: true, slow: false, stored: []string{"oneAB", "two"}, reported: "release of \"Shared\": not known to be saved:\nNOTE-2: \"twoX\""},
+		"past ten seconds":  {lost: false, slow: true, stored: []string{"oneAB", "twoX"}, reported: errOverrun.Error()},
 	} {
 		t.Run(name, func(t *testing.T) {
 			d := unsaved(t)
@@ -641,9 +641,9 @@ func TestClosingTheWindowSaysWhatIsNotSaved(t *testing.T) {
 		reported string
 		stored   []string
 	}{
-		"an edit, the server down":       {true, []func(*gowakutest.Tester){edit}, header + `NOTE-1: "one more"`, []string{"one"}},
-		"an added note, the server down": {true, []func(*gowakutest.Tester){add}, header + `a new note: "two"`, []string{"one"}},
-		"nothing unsaved":                {false, []func(*gowakutest.Tester){edit, add}, "", []string{"one more", "two"}},
+		"an edit, the server down":       {down: true, do: []func(*gowakutest.Tester){edit}, reported: header + `NOTE-1: "one more"`, stored: []string{"one"}},
+		"an added note, the server down": {down: true, do: []func(*gowakutest.Tester){add}, reported: header + `a new note: "two"`, stored: []string{"one"}},
+		"nothing unsaved":                {down: false, do: []func(*gowakutest.Tester){edit, add}, reported: "", stored: []string{"one more", "two"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			server, line, s := onALine(t)
