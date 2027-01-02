@@ -265,7 +265,7 @@ func NewLine(t *testing.T, address string) *Line {
 		Transport:      &http.Transport{DisableKeepAlives: true},
 		Rewrite:        func(r *httputil.ProxyRequest) { r.SetURL(target) },
 		ErrorHandler:   func(http.ResponseWriter, *http.Request, error) { panic(http.ErrAbortHandler) },
-		ModifyResponse: losing(l),
+		ModifyResponse: func(r *http.Response) error { return loseIfAsked(l, r) },
 	}))
 	server.Config.ErrorLog = nil
 	t.Cleanup(func() { l.Cut(); server.Close() })
@@ -273,21 +273,19 @@ func NewLine(t *testing.T, address string) *Line {
 	return l
 }
 
-// losing cuts l on the answer to a write, if l was asked to lose one.
-func losing(l *Line) func(*http.Response) error {
-	return func(r *http.Response) error {
-		if r.Request.Method != http.MethodPost || !l.loseAnswer.CompareAndSwap(true, false) {
-			return nil
-		}
-		body, err := io.ReadAll(r.Body)
-		result := new(notes.Result)
-		if err = errors.Join(err, json.Unmarshal(body, result)); err != nil {
-			return fmt.Errorf("read the answer to lose: %w", err)
-		}
-		l.lost.Store(result)
-		l.Cut()
-		return errors.New("cut")
+// loseIfAsked cuts l on the answer to a write, if l was asked to lose one.
+func loseIfAsked(l *Line, r *http.Response) error {
+	if r.Request.Method != http.MethodPost || !l.loseAnswer.CompareAndSwap(true, false) {
+		return nil
 	}
+	body, err := io.ReadAll(r.Body)
+	result := new(notes.Result)
+	if err = errors.Join(err, json.Unmarshal(body, result)); err != nil {
+		return fmt.Errorf("read the answer to lose: %w", err)
+	}
+	l.lost.Store(result)
+	l.Cut()
+	return errors.New("cut")
 }
 
 // cuttable serves through next until l is cut, and ends what is under way when it is.
