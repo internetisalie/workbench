@@ -50,7 +50,7 @@ type Request struct {
 	Record string
 	// Target is the full ID of what the request acts on, such as one row of a list. If it
 	// is empty, that is Record, and without a Record the panel as a whole. While a request
-	// for a target waits for its answer, the panel takes no other one for it.
+	// for a target waits for its answer, Submit takes no other one for it.
 	Target string
 	// Revision, if set, changes whenever the input behind a button changes, changing back
 	// included. A press of a button that was drawn for another revision does nothing.
@@ -141,9 +141,9 @@ func (p *Panel) Submit(r Request) {
 
 // SubmitAlways asks for r as Submit does, also while the panel is closed or shows another
 // record, and while the window closes. It reports whether r went out: if the loading has
-// stopped, Do is nil or the target waits, nothing happens and no row stands in the panel.
+// stopped or Do is nil, nothing happens and no row stands in the panel.
 func (p *Panel) SubmitAlways(r Request) bool {
-	if p.load.stopped() || r.Do == nil || p.waiting(r.target()) {
+	if p.load.stopped() || r.Do == nil {
 		return false
 	}
 	w := p.load.workbench
@@ -237,11 +237,11 @@ func (q *request) tell(result Result) {
 	}
 }
 
-// canRepeat is false once the provider that q was meant for is gone, while the window
-// closes, and while another request for the same target waits.
+// canRepeat is false once the provider that q was meant for is gone, and while another
+// request for the same target waits.
 func (q *request) canRepeat() bool {
 	p := q.panel
-	return q.Outcome == Unknown && !p.load.stopped() && !p.load.workbench.closing && !p.waiting(q.target())
+	return q.Outcome == Unknown && !p.load.stopped() && !p.waiting(q.target())
 }
 
 // remove takes the row of q away, and reports whether it was there.

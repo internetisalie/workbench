@@ -1009,11 +1009,9 @@ func TestCloseJoinsWhatStartedAndStartsNothingElse(t *testing.T) {
 // loom:tc LDT-065-REQ#TC-32b
 func TestEveryLoadingIsReleasedOnce(t *testing.T) {
 	released := map[string]int{}
-	var loads []*workbench.Load
 	broken := errors.New("still held")
 	extension := func(name string, start error, release error) workbench.Extension {
 		return workbench.Extension{Name: name, Start: func(l *workbench.Load) error {
-			loads = append(loads, l)
 			workbench.OnEnd(l, func() error { released[name]++; return release })
 			return start
 		}}
@@ -1031,11 +1029,10 @@ func TestEveryLoadingIsReleasedOnce(t *testing.T) {
 	w.Unload("failing")
 	w.Close()
 	w.Close()
-	workbench.OnEnd(loads[0], func() error { released["late"]++; return nil })
 	if err := workbench.Drain(t.Context(), w); !errors.Is(err, broken) {
 		t.Fatalf("Drain returns %v", err)
 	}
-	want := map[string]int{"failing": 1, "unloaded": 1, "open": 1, "late": 1}
+	want := map[string]int{"failing": 1, "unloaded": 1, "open": 1}
 	if !maps.Equal(released, want) {
 		t.Fatalf("released %v, want %v", released, want)
 	}

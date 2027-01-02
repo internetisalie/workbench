@@ -186,9 +186,6 @@ func (l *Load) stopped() bool { return l.ended || l.failing }
 
 // end stops the loading and releases what it owns, the latest first.
 func (l *Load) end() {
-	if l.ended {
-		return
-	}
 	l.ended = true
 	l.cancel()
 	releases := l.onEnd

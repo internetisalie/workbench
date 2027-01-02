@@ -70,10 +70,9 @@ type lifetime struct {
 
 // crew counts the workers until no more can start and none runs.
 type crew struct {
-	mu      sync.Mutex // guards sealed, running and additions to workers
+	mu      sync.Mutex // guards sealed and running
 	sealed  bool
 	running int
-	workers sync.WaitGroup
 	drained chan struct{} // closed once admission is sealed and every worker has returned
 }
 
@@ -86,10 +85,10 @@ func (c *crew) start(fn func()) {
 		return
 	}
 	c.running++
-	c.workers.Go(func() {
+	go func() {
 		defer c.leave()
 		fn()
-	})
+	}()
 }
 
 func (c *crew) leave() {
@@ -146,13 +145,7 @@ func BeforeClose(l *Load, waits func() bool) { l.beforeClose = waits }
 // OnEnd makes release run once, on the window's goroutine, when the loading fails, is
 // unloaded or closes, to release what the loading owns. Call it as soon as there is
 // something to release. Drain returns the errors of all releases.
-func OnEnd(l *Load, release func() error) {
-	if l.ended {
-		runRelease(l, release)
-		return
-	}
-	l.onEnd = append(l.onEnd, release)
-}
+func OnEnd(l *Load, release func() error) { l.onEnd = append(l.onEnd, release) }
 
 func runRelease(l *Load, release func() error) {
 	if err := contain(release); err != nil {
