@@ -34,8 +34,8 @@ github.com/hashicorp/golang-lru/v2 v2.0.0 h1:Lf+9eD8m5pncvHAOCQj49GSN6aQI8XGfI5O
 github.com/hashicorp/golang-lru/v2 v2.0.0/go.mod h1:QeFd9opnmA6QUJc5vARoKUSoFhyfM2/ZepoAG6RGpeM=
 github.com/inconshreveable/mousetrap v1.1.0 h1:wN+x4NVGpMsO7ErUn/mUI3vEoE6Jt13X2s0bqwp9tc8=
 github.com/inconshreveable/mousetrap v1.1.0/go.mod h1:vpF70FUmC8bwa3OWnCshd2FqLfsEA9PFc4w1p2J65bw=
-github.com/internetisalie/golua v0.5.0-internetisalie.7 h1:c/BqwDWFv3+CsffYwD37FG+uTFTjRejeH0+vihsLSzg=
-github.com/internetisalie/golua v0.5.0-internetisalie.7/go.mod h1:E4hooemq8x2X7oDC33Lfq/FpZDzdlHf7YC02hPOhD74=
+github.com/internetisalie/golua v0.5.0-internetisalie.8 h1:ji3LnWIaMenToJNqZgKZC+LySu5CA4nSE5vYoauXojw=
+github.com/internetisalie/golua v0.5.0-internetisalie.8/go.mod h1:E4hooemq8x2X7oDC33Lfq/FpZDzdlHf7YC02hPOhD74=
 github.com/internetisalie/gowaku v0.3.1-0.20261225120006-954caf34ec12 h1:73nNpYb8GS+FmlTOnQM3+TlHSn/DUbpUSwmBQIJ8PHg=
 github.com/internetisalie/gowaku v0.3.1-0.20261225120006-954caf34ec12/go.mod h1:kDHrB5dZz2NsnTZ2e10/el/StqPf5UUnn8MdUny4nvQ=
 github.com/internetisalie/gowaku/markdown v0.3.1-0.20261225120006-954caf34ec12 h1:yzGf1S6mk4O3+u6BPfivVbIaM2CE3ceDZr9cVCskzyo=
