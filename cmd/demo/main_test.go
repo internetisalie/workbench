@@ -148,6 +148,46 @@ func TestLostAnswerInTheWindow(t *testing.T) {
 	}
 }
 
+// Saved stays below the field until the text changes, here or by another writer.
+func TestSavedStaysInTheWindow(t *testing.T) {
+	server := start(t, supply.InFile("Server", filepath.Join(t.TempDir(), "notes"), ""))
+	served := httptest.NewServer(supply.Handler(supply.Of(server, "Server")))
+	t.Cleanup(func() { served.CloseClientConnections(); served.Close() })
+	s := files(t)
+	s.shared = served.URL
+	host, tt := window(t, s, gowakutest.Options{})
+	for instance, store := range map[string]notes.Notes{work: supply.Of(host, work), shared: supply.Of(server, "Server")} {
+		t.Run(instance, func(t *testing.T) {
+			write := func(number, id, text string) {
+				t.Helper()
+				if r := store.Write(t.Context(), notes.Request{Number: number, ID: id, Text: text}); r.Outcome != notes.Accepted {
+					t.Fatalf("%+v", r)
+				}
+			}
+			write("1", "", "one")
+			tt.Tap(instance)
+			wait(tt, "NOTE-1 one", true)
+			tt.Tap("NOTE-1 one")
+			tt.Tap("Text of NOTE-1")
+			tt.Key(input.KeyEnd, input.ModControl)
+			tt.Type("!")
+			wait(tt, "NOTE-1 one!", true)
+			write("2", "", "two")
+			wait(tt, "NOTE-2 two", true)
+			wait(tt, "Saving…", false)
+			if _, ok := tt.Find("Saved"); !ok {
+				t.Fatalf("the saved note does not say so after a later list\n%s", tt.Dump())
+			}
+			write("3", "NOTE-1", "theirs")
+			wait(tt, "NOTE-1 theirs", true)
+			if _, ok := tt.Find("Saved"); ok {
+				t.Fatal("the text of another writer is called saved")
+			}
+			tt.Tap("Close " + instance)
+		})
+	}
+}
+
 // Nine unknown outcomes leave the list and the form their room. With DEMO_MANY_PICTURE set,
 // it writes a picture to that file.
 func TestManyUnknownOutcomes(t *testing.T) {

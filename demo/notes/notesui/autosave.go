@@ -10,10 +10,11 @@ import (
 // autosave holds what the user made of the texts of notes, until the list has them. It sends
 // one save of the notebook at a time, and belongs to the window's goroutine.
 type autosave struct {
-	edits   map[string]*edit // by note ID: the notes that have a text of their own
-	waiting []string         // the notes whose text is to be sent, in the order they began to wait
-	sent    int              // numbers each save
-	closing bool             // the window is closing
+	edits   map[string]*edit  // by note ID: the notes that have a text of their own
+	saved   map[string]string // by note ID: the text last saved, once the field follows the list
+	waiting []string          // the notes whose text is to be sent, in the order they began to wait
+	sent    int               // numbers each save
+	closing bool              // the window is closing
 }
 
 // edit is the text of a note as the user left it, and how its latest save stands.
@@ -65,19 +66,23 @@ func (a *autosave) unanswered() bool {
 func (a *autosave) listRead() {
 	for id, e := range a.edits {
 		if e.result.Outcome == workbench.Accepted && !slices.Contains(a.waiting, id) {
+			a.saved[id] = e.text
 			delete(a.edits, id)
 		}
 	}
 }
 
-// status says how the text of a note stands, or nothing if it is the list's.
-func (a *autosave) status(id string) string {
-	e := a.edits[id]
+// status says how the text of a note of the list stands, or nothing if it was not saved here.
+func (a *autosave) status(note notes.Note) string {
+	e := a.edits[note.ID]
 	if e == nil {
+		if text, ok := a.saved[note.ID]; ok && text == note.Text {
+			return "Saved"
+		}
 		return ""
 	}
-	waits := slices.Contains(a.waiting, id)
-	invalid := check(id, e.text)
+	waits := slices.Contains(a.waiting, note.ID)
+	invalid := check(note.ID, e.text)
 	switch {
 	case e.result.Outcome == workbench.Unknown:
 		return "Save uncertain"

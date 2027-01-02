@@ -339,11 +339,16 @@ func TestFieldShowsTheTextUntilTheListHasIt(t *testing.T) {
 		field(t, tt, "mine")
 		m.fail(nil)
 		wait(tt, "NOTE-1 mine")
-		lacks(tt, "Saved")
+		m.publish("NOTE-2", "later")
+		wait(tt, "NOTE-2 later")
+		if _, ok := tt.Find("Saved"); !ok {
+			t.Fatalf("the saved note does not say so after a later list\n%s", tt.Dump())
+		}
 		field(t, tt, "mine")
 		m.publish("NOTE-1", "theirs")
 		wait(tt, "NOTE-1 theirs")
 		field(t, tt, "theirs")
+		gone(t, tt, "Saved")
 	})
 	t.Run("refused", func(t *testing.T) {
 		m, tt := edited(t, func(m *memory) { m.refuse = "no room" })
@@ -465,6 +470,22 @@ func TestFieldKeepsTheSavedTextWhenTheListFails(t *testing.T) {
 	if v := value(t, tt, "Text of NOTE-1"); v != "mine" {
 		t.Fatalf("the field went back to %q", v)
 	}
+}
+
+// A list from before a save says nothing of it, and the one that has the saved text says Saved.
+func TestSavedShowsOnceTheListHasTheText(t *testing.T) {
+	m := with("one", "two")
+	w, tt := show(t, ahead{memory: m})
+	open(t, w, tt, "NOTE-1")
+	wait(tt, "NOTE-1 one")
+	replace(tt, "Text of NOTE-1", "mine")
+	wait(tt, "Saved")
+	m.publish("NOTE-2", "other")
+	wait(tt, "NOTE-2 other")
+	gone(t, tt, "Saved")
+	m.publish("NOTE-1", "mine")
+	wait(tt, "NOTE-1 mine")
+	wait(tt, "Saved")
 }
 
 // Dismissing the row of an older save does not let another one out beside the latest.

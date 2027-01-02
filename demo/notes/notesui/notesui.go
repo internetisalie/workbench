@@ -70,7 +70,7 @@ type typed struct {
 // New returns the extension for one instance.
 func New(options Options) workbench.Extension {
 	return workbench.Extension{Name: options.Instance, Start: func(l *workbench.Load) error {
-		x := &extension{Options: options, load: l, typed: typed{saves: autosave{edits: map[string]*edit{}}}}
+		x := &extension{Options: options, load: l, typed: typed{saves: autosave{edits: map[string]*edit{}, saved: map[string]string{}}}}
 		workbench.BeforeClose(l, x.beforeClose)
 		x.newestFirst = workbench.Declare(l, "Newest note first", false)
 		x.panel = l.Panel(workbench.PanelOptions{
@@ -236,7 +236,7 @@ func (s *viewState) editor(ctx gowaku.BuildContext) gowaku.Widget {
 		basic.ConstrainedBox{MaxHeight: max(120, basic.WindowSizeOf(ctx).H/4), Child: basic.Scroll{Fit: true, Child: x.load.Prose(x.Instance, note.Text)}},
 		s.textField(note),
 	}
-	if status := x.saves.status(note.ID); status != "" {
+	if status := x.saves.status(note); status != "" {
 		children = append(children, basic.Text{Content: status, Style: basic.ThemeOf(ctx).Text.Caption})
 	}
 	return basic.Column{Cross: layout.CrossStretch, Size: layout.MainMin, Spacing: theme.Space8, Children: children}
